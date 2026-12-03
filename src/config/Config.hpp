@@ -28,6 +28,12 @@ struct Settings {
     float hud_distance = 2.0f;
     float hud_width_degrees = 80.0f;
     float hud_scale = 1.0f;
+    // SteamVR reuses VDXR's projection composition without its pose policy.
+    bool steamvr_baked_hud = true;
+    // Optional previous room-anchored mode, used only when SteamVRBaked=0.
+    bool steamvr_world_locked_hud = true;
+    float steamvr_hud_width_degrees = 35.0f;
+    float steamvr_hud_distance = 2.0f;
 
     /* Native post-processing applied in the per-eye blit shader. */
     bool postfx_enabled = false;
@@ -105,6 +111,7 @@ float hud_horizontal_offset = 0.0f;
 
     /* Manual reload (VR pump gestures); shotgun first */
     bool manual_reload_shotgun = true;
+    bool manual_grenades = true;
 
     /* Debug */
     bool debug_force_no_hud_layer = false;  /* Skip HUD layer submission for VDXR testing */

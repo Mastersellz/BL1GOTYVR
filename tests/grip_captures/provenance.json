@@ -1,0 +1,19 @@
+{
+  "nativeLogSha256": "423badd2563f335911ec8731431ef0c2a45a92529b3c1b1cc4de0d0c8e125085",
+  "nativeSourceId": "cd8b702e380c",
+  "records": [
+    {
+      "token": 1,
+      "pair": 925,
+      "fixtureSha256": "e59e058942b1ddc1138dac40f7e63decb2152e33a5fc4ddd312f63a95064978c",
+      "recordedReason": "center-shift-limit"
+    },
+    {
+      "token": 2,
+      "pair": 1527,
+      "fixtureSha256": "17649e1f98125c826757b89e55e384236cadc8f6db75b1ffaced72d057a84be9",
+      "recordedReason": "center-shift-limit"
+    }
+  ],
+  "limits": "Two captured initial poses, not a continuous render/rotation trace"
+}

@@ -1,0 +1,11 @@
+{
+  "status": "experimental-not-installed-or-headset-verified",
+  "baselineSourceId": "976406665c70",
+  "baselineSdk": "0.4.2",
+  "manualOnlyContract": 1,
+  "normalizedInputReviewed": "02d8b7afb73706faf7c8cc7573fed85dfef5e947d410ee9041ef5f4a99d7923b",
+  "after": {
+    "src/input/InputHook.cpp": "b5ff75eeb992bae08c77deca706945ce73b8455f8f7839a8d8f85199b2766c2e",
+    "src/input/ManualReloadReadiness.hpp": "d646cd8af47cf6426b4375b2e5248f28d9671db37e980f0afcd91432bf6fa1a3"
+  }
+}

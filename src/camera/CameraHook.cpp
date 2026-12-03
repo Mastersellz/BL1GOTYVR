@@ -1,4 +1,6 @@
 #include "CameraHook.hpp"
+#include "WorldCenter.hpp"
+#include "PauseMenuStateBridge.hpp"
 #include "ViewAnchor.hpp"
 #include "CameraPosePolicy.hpp"
 #include "UE3Scanner.hpp"
@@ -219,6 +221,8 @@ using ExecuteRenderCommandFn = void(__fastcall*)(void*);
 static RenderCommandConstructorFn s_originalRenderCommandConstructor = nullptr;
 static ExecuteRenderCommandFn s_originalExecuteRenderCommand = nullptr;
 static bool s_poseReferenceValid = false;
+static WorldCenter s_worldCenter;
+static SRWLOCK s_poseReferenceLock=SRWLOCK_INIT;
 static bool s_poseReferenceSimulated = false;
 static float s_poseReferencePosition[3] = {};
 static float s_poseReferenceRotation[4] = {};
@@ -435,6 +439,81 @@ bool CanApplyVrTurn() {
         camera.worldInfoOffset >= 0x58 && camera.pauserOffset >= 0x58;
 }
 
+bool IsGamePaused() {
+    return GetGamePauseObservation().IsPaused();
+}
+
+GamePauseObservation GetGamePauseObservation() {
+    const CameraInfo camera = GetCameraSnapshot();
+    auto observation = detail::ReadGamePauseObservation(camera.found, camera.controllerAddress,
+        camera.worldInfoOffset, camera.pauserOffset,
+        [](uintptr_t address, uintptr_t& value) {
+            return CameraRead(address, &value, sizeof(value));
+        });
+    if (camera.found) {
+        const auto identity = input::WeaponAimSystem::Instance().GetPlayerIdentity();
+        if (identity.pawnValid && identity.controller == camera.controllerAddress) {
+            const auto menu = ReadSdkPauseMenuStatus(identity.controller, identity.pawn);
+            observation.sdkMenu = menu.active;
+            observation.sdkFresh = menu.fresh;
+            observation.sdkUpdatedMs = menu.updatedMs;
+        }
+    }
+    return observation;
+}
+
+void TracePauseMenuRender(bool present, const GamePauseObservation& observation,
+                          const PauseMenuTraceContext& context) {
+    struct Lane {
+        detail::PauseMenuTraceWindow window;
+        GamePauseObservation observation;
+        const char* route = "";
+        int ticket = -1, submitted = -1;
+        bool initialized = false, escapeDown = false, bDown = false;
+    };
+    static SRWLOCK traceLock = SRWLOCK_INIT;
+    static Lane lanes[2];
+    const bool escapeDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    input::ControllerState controllers[2] = {};
+    const bool bDown = input::XRInput::Instance().GetControllerSnapshot(controllers) &&
+        controllers[1].valid && controllers[1].buttonB;
+    const uint64_t now = GetTickCount64();
+    AcquireSRWLockExclusive(&traceLock);
+    auto& lane = lanes[present ? 1 : 0];
+    const auto& previous = lane.observation;
+    const bool keyEdge = (escapeDown && !lane.escapeDown) || (bDown && !lane.bDown);
+    const bool signalChanged = lane.initialized &&
+        (observation.found != previous.found || observation.controller != previous.controller ||
+         observation.world != previous.world || observation.worldRead != previous.worldRead ||
+         observation.pauserRead != previous.pauserRead || observation.IsPaused() != previous.IsPaused());
+    const bool event = signalChanged || strcmp(lane.route, context.route) != 0 ||
+        lane.ticket != context.ticket || lane.submitted != context.submitted;
+    const bool trigger = keyEdge || (signalChanged && !lane.window.Active(now));
+    const bool emit = lane.window.Sample(now, trigger, event);
+    const uint32_t sample = lane.window.count;
+    lane.initialized = true;
+    lane.observation = observation;
+    lane.route = context.route;
+    lane.ticket = context.ticket;
+    lane.submitted = context.submitted;
+    lane.escapeDown = escapeDown;
+    lane.bDown = bDown;
+    ReleaseSRWLockExclusive(&traceLock);
+    if (!emit) return;
+    Log("[PauseTrace] ms=%llu thread=%lu stage=%s route=%s sample=%u keyEdge=%d ESC=%d B=%d "
+        "found=%d controller=%p worldOff=0x%X pauserOff=0x%X worldRead=%d world=%p "
+        "pauserRead=%d pauser=%p rawPaused=%d sdkMenu=%d sdkFresh=%d sdkUpdatedMs=%llu ticket=%d eye=%d pair=%llu frame=%llu "
+        "theater=%d recovery=%u missing=%u submitted=%d; diagnostic-only",
+        static_cast<unsigned long long>(now), GetCurrentThreadId(), present ? "Present" : "Draw",
+        context.route, sample, keyEdge, escapeDown, bDown, observation.found,
+        reinterpret_cast<void*>(observation.controller), observation.worldInfoOffset, observation.pauserOffset,
+        observation.worldRead, reinterpret_cast<void*>(observation.world), observation.pauserRead,
+        reinterpret_cast<void*>(observation.pauser), observation.WorldPaused(), observation.sdkMenu,
+        observation.sdkFresh, static_cast<unsigned long long>(observation.sdkUpdatedMs), context.ticket, context.eye,
+        static_cast<unsigned long long>(context.pair), static_cast<unsigned long long>(context.frame),
+        context.theater, context.recovery, context.missing, context.submitted);
+}
+
 bool IsVrTurnBlocked() {
     const CameraInfo camera = GetCameraSnapshot();
     if (!camera.found) return true;
@@ -578,9 +657,16 @@ int32_t* GetCameraRotation() {
 }
 bool GetPoseReference(float position[3], float rotation[4]) {
     if (!position || !rotation) return false;
-    memcpy(position, s_poseReferencePosition, sizeof(float) * 3);
-    memcpy(rotation, s_poseReferenceRotation, sizeof(float) * 4);
-    return true;
+    AcquireSRWLockShared(&s_poseReferenceLock);
+    const bool valid=s_poseReferenceValid && s_worldCenter.valid &&
+        s_worldCenter.simulated==xr::FrameLoop::Instance().IsDesktopTestMode() &&
+        (s_worldCenter.simulated || s_worldCenter.session==xr::OpenXRContext::Instance().GetTrackingSessionGeneration());
+    if (valid) {
+        memcpy(position,s_poseReferencePosition,sizeof(float)*3);
+        memcpy(rotation,s_poseReferenceRotation,sizeof(float)*4);
+    }
+    ReleaseSRWLockShared(&s_poseReferenceLock);
+    return valid;
 }
 void SuppressRecoilTick(bool firing) {
     if (!IsViewportPoseThread(GetCurrentThreadId(),
@@ -627,6 +713,7 @@ void RequestPlayerIdentityRefresh() {
 
 // Request camera recenter (call from input handler or command system)
 void RequestRecenter() {
+    xr::OpenXRContext::Instance().RequestHudReanchor();
     s_relativeHeadYawValid.store(false, std::memory_order_release);
     s_physicalMeleeYawAnchorValid.store(false, std::memory_order_release);
     s_recenterRequested.store(true, std::memory_order_release);
@@ -814,7 +901,7 @@ bool PrepareMotionPairPostAnimation() {
         !s_gamePitchReferenceValid.load(std::memory_order_acquire) ||
         !s_stereoReady.load(std::memory_order_acquire) ||
         IsVehicleCameraActive() || IsDownedFirstPersonActive() ||
-        IsTransientFirstPersonActionActive()) return false;
+        IsTransientFirstPersonActionActive() || IsGamePaused()) return false;
     auto& frameLoop = xr::FrameLoop::Instance();
     auto& inputHook = input::InputHook::Instance();
     auto& weaponAim = input::WeaponAimSystem::Instance();
@@ -833,6 +920,8 @@ bool PrepareMotionPairPostAnimation() {
     xr::StereoRenderTicket ticket = {};
     if (!frameLoop.AcquireRenderTicket(ticket) || ticket.eye != 0 ||
         ticket.motionPosePrepared) return false;
+    if (ticket.trackingPoseStamp.sessionGeneration!=s_worldCenter.session ||
+        ticket.trackingPoseStamp.sessionGeneration!=xr::OpenXRContext::Instance().GetTrackingSessionGeneration()) return false;
     ApplyQueuedVrTurn(camera);
     SuppressRecoilTick(weaponAim.IsFireActive());
     if (!CameraRead(camera.cameraCacheRotation, ticket.baseRotation,
@@ -900,6 +989,30 @@ static void __fastcall HookedViewportDraw(void* viewportClient, void* viewport, 
         UpdateVehicleLifecycleFast(camera);
     if (!camera.found || (!simulatedPose &&
         (!openXR.IsInitialized() || !s_stereoReady.load(std::memory_order_acquire)))) {
+        if (!simulatedPose)
+            TracePauseMenuRender(false, GetGamePauseObservation(), {.route = "camera-unavailable-vanilla-draw"});
+        s_originalViewportDraw(viewportClient, viewport, canvas);
+        return;
+    }
+
+    // Let vanilla Draw compose the pause UI once, with no VR FOV, eye offset,
+    // native view duplication or weapon pose. Keep the tracking reference intact.
+    static bool pauseMenuWasActive = false; // Viewport/game thread only.
+    const auto pauseObservation = GetGamePauseObservation();
+    const bool pauseMenuActive = !simulatedPose && pauseObservation.IsPaused();
+    if (pauseMenuActive != pauseMenuWasActive) {
+        pauseMenuWasActive = pauseMenuActive;
+        AcquireSRWLockExclusive(&s_pendingViewPoseLock);
+        s_pendingViewPoses[0] = {};
+        s_pendingViewPoses[1] = {};
+        ReleaseSRWLockExclusive(&s_pendingViewPoseLock);
+        ClearCommandPoses();
+        SuspendNativeMultiview();
+        frameLoop.AbortStereoPair();
+    }
+    if (pauseMenuActive) {
+        TracePauseMenuRender(false, pauseObservation, {.route = "pause-vanilla-draw"});
+        input::InputHook::Instance().DiscardPendingTurn();
         s_originalViewportDraw(viewportClient, viewport, canvas);
         return;
     }
@@ -907,11 +1020,15 @@ static void __fastcall HookedViewportDraw(void* viewportClient, void* viewport, 
     xr::StereoRenderTicket renderTicket = {};
     const bool realPoseValid = !simulatedPose && frameLoop.AcquireRenderTicket(renderTicket);
     if (!simulatedPose && !realPoseValid) {
+        TracePauseMenuRender(false, pauseObservation, {.route = "no-ticket-vanilla-draw", .ticket = 0});
         s_originalViewportDraw(viewportClient, viewport, canvas);
         return;
     }
 
     const int eye = simulatedPose ? frameLoop.GetRenderEye() : renderTicket.eye;
+    if (!simulatedPose)
+        TracePauseMenuRender(false, pauseObservation, {.route = "vr-draw", .ticket = 1,
+            .eye = eye, .pair = renderTicket.pairSerial});
     bool rebuildMotionPose = false;
     if (renderTicket.motionPosePrepared) {
         const auto identity = input::WeaponAimSystem::Instance().GetPlayerIdentity();
@@ -1108,20 +1225,34 @@ static void __fastcall HookedViewportDraw(void* viewportClient, void* viewport, 
             const float* headRotation = simulatedPose
                 ? simulatedRotation : renderTicket.headRotation;
 
-            if (s_poseReferenceValid && s_poseReferenceSimulated != simulatedPose)
-                s_poseReferenceValid = false;
-            if (eye == 0 && s_recenterRequested.exchange(false, std::memory_order_acq_rel))
-                s_poseReferenceValid = false;
-            if (!s_poseReferenceValid) {
-                memcpy(s_poseReferencePosition, headPosition, sizeof(s_poseReferencePosition));
-                memcpy(s_poseReferenceRotation, headRotation, sizeof(s_poseReferenceRotation));
-                memcpy(s_aimBasisRotation, headRotation, sizeof(s_aimBasisRotation));
+            const bool centerRequested=s_recenterRequested.load(std::memory_order_acquire);
+            const auto centerIdentity=input::WeaponAimSystem::Instance().GetPlayerIdentity();
+            const bool centerGameplayReady=centerIdentity.pawnValid && centerIdentity.controller==camera.controllerAddress;
+            const uint64_t trackingSession=simulatedPose ? 0 : renderTicket.trackingPoseStamp.sessionGeneration;
+            if (!simulatedPose && trackingSession!=openXR.GetTrackingSessionGeneration()) __leave;
+            const bool newTrackingBasis=!s_worldCenter.valid || s_worldCenter.simulated!=simulatedPose ||
+                s_worldCenter.session!=trackingSession;
+            if (newTrackingBasis || (eye==0 && centerRequested)) {
+                // Only the first eye can establish a basis. Invalid/inferred
+                // startup poses and menus must not become a permanent center.
+                WorldCenter candidate=s_worldCenter;
+                if (eye!=0 || !candidate.Capture(simulatedPose,trackingSession,
+                        renderTicket.trackingPoseStamp.fullyTracked,centerGameplayReady,headPosition,headRotation))
+                    __leave;
+                AcquireSRWLockExclusive(&s_poseReferenceLock);
+                s_worldCenter=candidate;
+                memcpy(s_poseReferencePosition,s_worldCenter.position,sizeof(s_poseReferencePosition));
+                memcpy(s_poseReferenceRotation,s_worldCenter.rotation,sizeof(s_poseReferenceRotation));
+                memcpy(s_aimBasisRotation,s_worldCenter.rotation,sizeof(s_aimBasisRotation));
                 s_aimBasisValid = true;
                 s_poseReferenceSimulated = simulatedPose;
                 s_poseReferenceValid = true;
+                ReleaseSRWLockExclusive(&s_poseReferenceLock);
+                if (centerRequested) s_recenterRequested.exchange(false,std::memory_order_acq_rel);
                 player::ArmIKSystem::Instance().RequestRoomScaleReset();
-                Log("[Camera] 6DoF tracking reference captured at pair=%llu",
-                    static_cast<unsigned long long>(renderTicket.pairSerial));
+                Log("[WorldCenter] Upright 6DoF origin captured: pair=%llu session=%llu simulated=%d; retained across pawn/weapon/menu/vehicle changes",
+                    static_cast<unsigned long long>(renderTicket.pairSerial),
+                    static_cast<unsigned long long>(trackingSession),simulatedPose);
             }
 
             const float inverseReference[4] = {
@@ -2680,7 +2811,6 @@ static void UpdateVehicleLifecycleFast(const CameraInfo& camera) {
         s_vehicleAnchorKind.store(0, std::memory_order_release);
         s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
         ClearVehiclePose();
-        s_recenterRequested.store(true, std::memory_order_release);
         s_gamePitchReferenceValid.store(false, std::memory_order_release);
         s_vehicleExitRecoveryUntilMs.store(
             GetTickCount64() + 10000, std::memory_order_release);
@@ -2756,7 +2886,6 @@ static void UpdateVehicleLifecycleFast(const CameraInfo& camera) {
     s_vehicleAnchorKind.store(1, std::memory_order_release);
     s_vehicleBoneProbeComplete.store(true, std::memory_order_release);
     s_vehicleAnchorReady.store(true, std::memory_order_release);
-    s_recenterRequested.store(true, std::memory_order_release);
     s_gamePitchReferenceValid.store(false, std::memory_order_release);
     s_vehicleEnterPending.store(true, std::memory_order_release);
     Log("[VehicleCamera] Fast entry: vehicle=%p component=%p steeringLocal=(%.1f,%.1f,%.1f)",
@@ -2807,7 +2936,6 @@ static DWORD WINAPI VehicleAnchorProbeThread(void* parameter) {
         s_vehicleAnchorKind.store(1, std::memory_order_release);
         s_vehicleBoneProbeComplete.store(true, std::memory_order_release);
         s_vehicleAnchorReady.store(true, std::memory_order_release);
-        s_recenterRequested.store(true, std::memory_order_release);
         s_gamePitchReferenceValid.store(false, std::memory_order_release);
         s_vehicleEnterPending.store(true, std::memory_order_release);
         Log("[VehicleCamera] Direct anchor resolved: vehicle=%p component=%p "
@@ -3036,7 +3164,6 @@ static void ProbeLocalVehicle(const input::PlayerIdentitySnapshot& identity) {
             s_vehicleAnchorKind.store(0, std::memory_order_release);
             s_vehicleLocationOffset.store(-1, std::memory_order_release);
             s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
-            s_recenterRequested.store(true, std::memory_order_release);
             s_gamePitchReferenceValid.store(false, std::memory_order_release);
             s_vehicleExitRecoveryUntilMs.store(
                 GetTickCount64() + 10000, std::memory_order_release);
@@ -3061,7 +3188,6 @@ static void ProbeLocalVehicle(const input::PlayerIdentitySnapshot& identity) {
         s_vehicleAnchorKind.store(0, std::memory_order_release);
         s_vehicleLocationOffset.store(-1, std::memory_order_release);
         s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
-        s_recenterRequested.store(true, std::memory_order_release);
         s_gamePitchReferenceValid.store(false, std::memory_order_release);
         const bool armIkEnabled = player::ArmIKSystem::Instance().IsEnabled();
         s_vehicleArmIkWasEnabled.store(armIkEnabled, std::memory_order_release);

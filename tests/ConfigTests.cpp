@@ -215,6 +215,78 @@ static void ConfigClamps() {
     Check(cfg::GetMeleeRangeMultiplier() == 5.0f, "melee range was not clamped");
 }
 
+static void WorldHudSettings() {
+    TestIni ini;
+    cfg::Load(ini.path);
+    Check(cfg::Get().steamvr_world_locked_hud && cfg::Get().steamvr_hud_width_degrees == 35 &&
+          cfg::Get().steamvr_hud_distance == 2, "world HUD defaults");
+    WriteValue(ini.path,"HUD","SteamVRWorldLocked","0");
+    WriteValue(ini.path,"HUD","SteamVRWidthDegrees","200");
+    WriteValue(ini.path,"HUD","SteamVRDistance","-1");
+    WriteValue(ini.path,"HUD","Distance","9.5");
+    WriteValue(ini.path,"WeaponPose.test","Pitch","12.5");
+    cfg::Load(ini.path);
+    Check(!cfg::Get().steamvr_world_locked_hud && cfg::Get().steamvr_hud_width_degrees == 80 &&
+          cfg::Get().steamvr_hud_distance == .5f && cfg::Get().hud_distance == 9.5f, "world HUD clamps/runtime isolation");
+    cfg::Get().steamvr_world_locked_hud = true;
+    cfg::Get().steamvr_hud_width_degrees = 32;
+    cfg::Get().steamvr_hud_distance = 2.25f;
+    cfg::Save(ini.path);
+    cfg::Load(ini.path);
+    Check(cfg::Get().steamvr_world_locked_hud && cfg::Get().steamvr_hud_width_degrees == 32 &&
+          cfg::Get().steamvr_hud_distance == 2.25f && cfg::Get().hud_distance == 9.5f, "world HUD round trip");
+    char value[32] = {};
+    GetPrivateProfileStringA("WeaponPose.test","Pitch","",value,sizeof(value),ini.path);
+    Check(strcmp(value,"12.5")==0,"HUD save overwrote weapon profile");
+    Save(ini.path,Defaults());
+    Check(GetPrivateProfileIntA("HUD","SteamVRWidthDegrees",0,ini.path)==32,
+          "configurator erased new HUD keys");
+}
+
+static void BakedHudSettings() {
+    TestIni ini;
+    cfg::Load(ini.path);
+    Check(cfg::Get().steamvr_baked_hud, "Steam baked HUD default");
+    WriteValue(ini.path,"HUD","SteamVRBaked","0");
+    WriteValue(ini.path,"HUD","Distance","10");
+    WriteValue(ini.path,"HUD","WidthDegrees","50");
+    WriteValue(ini.path,"WeaponPose.test","Pitch","12.5");
+    cfg::Load(ini.path);
+    Check(!cfg::Get().steamvr_baked_hud && cfg::Get().hud_distance == 10 &&
+          cfg::Get().hud_width_degrees == 50, "baked mode changed VDXR layout values");
+    cfg::Get().steamvr_baked_hud = true;
+    cfg::Save(ini.path);
+    cfg::Get().steamvr_baked_hud = false;
+    cfg::Load(ini.path);
+    Check(cfg::Get().steamvr_baked_hud && cfg::Get().hud_distance == 10 &&
+          cfg::Get().hud_width_degrees == 50, "baked HUD round trip changed layout");
+    char value[32] = {};
+    GetPrivateProfileStringA("WeaponPose.test","Pitch","",value,sizeof(value),ini.path);
+    Check(strcmp(value,"12.5")==0,"baked HUD save overwrote weapon profile");
+    Save(ini.path,Defaults());
+    Check(GetPrivateProfileIntA("HUD","SteamVRBaked",0,ini.path)==1,
+          "configurator erased baked mode");
+}
+
+static void ManualGrenadeSettings() {
+    TestIni ini;
+    cfg::Load(ini.path);
+    Check(cfg::Get().manual_grenades, "manual grenade default is not enabled");
+    WriteValue(ini.path, "Gameplay", "ManualGrenades", "0");
+    WriteValue(ini.path, "WeaponPose.test", "Pitch", "12.5");
+    cfg::Load(ini.path);
+    Check(!cfg::Get().manual_grenades, "legacy grenade override not loaded");
+    cfg::Save(ini.path);
+    Check(GetPrivateProfileIntA("Gameplay", "ManualGrenades", 1, ini.path) == 0,
+          "legacy grenade override not saved");
+    Save(ini.path, Defaults());
+    Check(GetPrivateProfileIntA("Gameplay", "ManualGrenades", 1, ini.path) == 0,
+          "configurator erased legacy grenade override");
+    char value[32] = {};
+    GetPrivateProfileStringA("WeaponPose.test", "Pitch", "", value, sizeof(value), ini.path);
+    Check(strcmp(value, "12.5") == 0, "grenade settings overwrote weapon profiles");
+}
+
 int main(int argc, char** argv) {
     try {
         Check(argc == 2, "specify a test case");
@@ -224,6 +296,9 @@ int main(int argc, char** argv) {
         else if (test == "atomic_save") AtomicSave();
         else if (test == "write_failure") WriteFailure();
         else if (test == "config_clamps") ConfigClamps();
+        else if (test == "world_hud") WorldHudSettings();
+        else if (test == "baked_hud") BakedHudSettings();
+        else if (test == "manual_grenades") ManualGrenadeSettings();
         else if (test == "math") {
             Check(bl1gotyvr::player::RunTwoBoneIKSelfTest(), "IK self-test");
             Check(bl1gotyvr::player::RunRoomScaleBodySelfTest(), "room-scale self-test");

@@ -10,6 +10,9 @@
 
 #include <vector>
 #include <atomic>
+#include "SteamFrameDiagnostics.hpp"
+#include "WorldHudAnchor.hpp"
+#include "StableTrackingSpace.hpp"
 
 namespace bl1gotyvr { namespace xr {
 
@@ -34,6 +37,7 @@ public:
     void Shutdown();
     bool IsInitialized() const { return m_initialized.load(std::memory_order_acquire); }
     bool IsSteamRuntime() const { return m_isSteamRuntime; }
+    bool IsVdxrRuntime() const { return m_isVdxr; }
     bool NeedsRecovery() const { return m_recoveryRequested.load(std::memory_order_acquire); }
     void RequestRecovery(const char* call, XrResult result);
     bool ObserveFrameResult(const char* call, XrResult result);
@@ -54,11 +58,17 @@ public:
     bool EndFrameTheater(float sourceAspect, float distance = 2.5f,
                          float width = 2.8f);
     bool CanSubmitHud() const;
+    // Complete-frame fallback remains available; VDXR's pose/baking flag is separate.
+    bool UsesFinalFrameHud() const;
+    bool UsesSteamBakedHud() const;
+    bool UsesWorldLockedHud() const;
     bool WantsHudCapture() const;
     bool ShouldSeparateHud() const;
     bool ShouldBakeHud() const;
     bool ShouldSubmitCurrentViews() const { return m_integratedHud; }
-    bool PrepareHudTexture(ID3D11Texture2D* texture, uint64_t pairSerial);
+    bool PrepareHudTexture(ID3D11Texture2D* texture, uint64_t pairSerial,
+                           const XrView* renderedViews = nullptr, XrTime renderedDisplayTime = 0);
+    void RequestHudReanchor();
     bool PrepareReticleAt(const float position[3], const float forward[3],
                           float visualDistance, float angularSizeDegrees,
                           uint64_t pairSerial);
@@ -73,7 +83,14 @@ public:
     bool HasValidPose() const { return m_poseValid; }
     int GetSessionState() const { return (int)m_sessionState.load(std::memory_order_acquire); }
     bool GetPoseSnapshot(float headPosition[3], float headRotation[4],
-                         XrView views[2]) const;
+                          XrView views[2], SteamPoseStamp* steamStamp = nullptr,
+                          XrTime* locatedTime = nullptr, TrackingPoseStamp* trackingStamp = nullptr) const;
+    // In-game head/hands/anchors use stable session coordinates. Only located
+    // runtime poses and composition-layer submission cross the LOCAL boundary.
+    bool TrackingPoseToStable(XrTime time,const XrPosef& local,XrPosef& stable) const;
+    bool StableFromLocalAt(XrTime time,XrPosef& stableFromLocal) const;
+    bool LocalFromStableAt(XrTime time,XrPosef& localFromStable) const;
+    uint64_t GetTrackingSessionGeneration() const {return m_trackingSessionGeneration.load(std::memory_order_acquire);}
 
     // Eye data
     EyeData& GetLeftEye() { return m_leftEye; }
@@ -141,6 +158,9 @@ private:
     // Spaces
     XrSpace m_stageSpace = XR_NULL_HANDLE;
     XrSpace m_viewSpace = XR_NULL_HANDLE;
+    StableTrackingSpace m_stableTracking;
+    std::atomic<uint64_t> m_trackingSessionGeneration{0}; // Never recycled across session recovery.
+    mutable SRWLOCK m_trackingSpaceLock=SRWLOCK_INIT;
 
     // Frame
     XrFrameState m_frameState = {XR_TYPE_FRAME_STATE};
@@ -166,6 +186,12 @@ private:
     float m_hudPreparedOpacity = 1.0f;
     float m_hudPreparedHorizontalOffset = 0.0f;
     float m_hudPreparedVerticalOffset = 0.0f;
+    WorldHudAnchor m_hudWorldAnchor; // Protected with prepared HUD metadata.
+    XrPosef m_hudPreparedPose = {{0, 0, 0, 1}, {0, 0, 0}};
+    bool m_hudPreparedWorldLocked = false;
+    std::atomic<uint64_t> m_hudReanchorGeneration{0};
+    uint64_t m_hudConsumedReanchorGeneration = 0;
+    std::atomic<XrTime> m_hudReferenceChangeTime{0};
     SRWLOCK m_hudLock = SRWLOCK_INIT;
     EyeData m_reticle;
     bool m_reticlePainted = false;
@@ -191,6 +217,9 @@ private:
     float m_eyeRotations[2][4] = {};
     bool m_poseValid = false;
     mutable SRWLOCK m_poseLock = SRWLOCK_INIT;
+    SteamPoseStamp m_steamPoseStamp = {}; // Protected by m_poseLock; SteamVR only.
+    XrTime m_locatedTime = 0; // Time of the published views, not the latest xrWaitFrame.
+    TrackingPoseStamp m_trackingPoseStamp={}; // Same publication/lock as eyes/head.
     float m_ipd = 0.064f;
     float m_nearPlane = 0.1f;
     float m_farPlane = 10000.0f;

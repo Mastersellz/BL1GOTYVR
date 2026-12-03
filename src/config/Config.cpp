@@ -171,6 +171,14 @@ void Load(const char* path) {
 
     s_settings.hud_enabled = GetPrivateProfileIntA(
         "HUD", "Enabled", s_settings.hud_enabled, path) != 0;
+    s_settings.steamvr_world_locked_hud = GetPrivateProfileIntA(
+        "HUD", "SteamVRWorldLocked", s_settings.steamvr_world_locked_hud, path) != 0;
+    s_settings.steamvr_baked_hud = GetPrivateProfileIntA(
+        "HUD", "SteamVRBaked", s_settings.steamvr_baked_hud, path) != 0;
+    s_settings.steamvr_hud_width_degrees = std::clamp(
+        ReadFloat("HUD", "SteamVRWidthDegrees", s_settings.steamvr_hud_width_degrees, path), 10.0f, 80.0f);
+    s_settings.steamvr_hud_distance = std::clamp(
+        ReadFloat("HUD", "SteamVRDistance", s_settings.steamvr_hud_distance, path), 0.5f, 10.0f);
     s_settings.hud_distance = std::clamp(
         ReadFloat("HUD", "Distance", s_settings.hud_distance, path), 0.5f, 10.0f);
     s_settings.hud_width_degrees = std::clamp(
@@ -325,6 +333,8 @@ void Load(const char* path) {
     s_settings.manual_reload_shotgun = GetPrivateProfileIntA(
         "Gameplay", "ManualReloadShotgun",
         s_settings.manual_reload_shotgun ? 1 : 0, path) != 0;
+    s_settings.manual_grenades = GetPrivateProfileIntA(
+        "Gameplay", "ManualGrenades", s_settings.manual_grenades ? 1 : 0, path) != 0;
 
     Log("[Config] Loaded %s: %dx%d scale=%.2f FOV=%.1f IPD=%.1fmm "
         "convergenceShift=%.2f%% refresh=%.1fHz SFR=%s aim=(%.2f,%.2f) dot=%.1fm",
@@ -388,6 +398,10 @@ void Save(const char* path) {
     WritePrivateProfileStringA("Debug", "Logging", s_settings.debug_logging ? "1" : "0", path);
 
     WritePrivateProfileStringA("HUD", "Enabled", s_settings.hud_enabled ? "1" : "0", path);
+    WritePrivateProfileStringA("HUD", "SteamVRWorldLocked", s_settings.steamvr_world_locked_hud ? "1" : "0", path);
+    WritePrivateProfileStringA("HUD", "SteamVRBaked", s_settings.steamvr_baked_hud ? "1" : "0", path);
+    WriteFloat("HUD", "SteamVRWidthDegrees", s_settings.steamvr_hud_width_degrees, path);
+    WriteFloat("HUD", "SteamVRDistance", s_settings.steamvr_hud_distance, path);
     WriteFloat("HUD", "Distance", s_settings.hud_distance, path);
     WriteFloat("HUD", "WidthDegrees", s_settings.hud_width_degrees, path);
     WriteFloat("HUD", "Scale", s_settings.hud_scale, path);
@@ -478,6 +492,8 @@ void Save(const char* path) {
         s_settings.vanilla_hands_cut_threshold, path);
     WritePrivateProfileStringA("Gameplay", "ManualReloadShotgun",
         s_settings.manual_reload_shotgun ? "1" : "0", path);
+    WritePrivateProfileStringA("Gameplay", "ManualGrenades",
+        s_settings.manual_grenades ? "1" : "0", path);
     WritePrivateProfileStringA(nullptr, nullptr, nullptr, path);
 
     WIN32_FILE_ATTRIBUTE_DATA attributes = {};

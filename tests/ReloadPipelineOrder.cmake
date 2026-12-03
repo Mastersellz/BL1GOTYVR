@@ -1,6 +1,10 @@
-# Source contracts from the headset-validated original DLL. These checks do
+# Visual/pouch source contracts from the headset-validated original DLL, with
+# the requested direct seated-magazine acquisition replacing X-release mode.
+# These checks do
 # NOT observe native animation execution, skinning/upload or GPU visibility.
 file(READ "${SOURCE_DIR}/src/input/InputHook.cpp" input)
+include("${SOURCE_DIR}/tests/NormalizeLauncherIntegration.cmake")
+normalize_launcher_integration("${input}" input)
 foreach(signature IN ITEMS "ReapplyWeaponPose(void* component)" "ReapplyWeaponPose()")
     string(FIND "${input}" "bool InputHook::${signature}" start)
     if(start LESS 0)
@@ -20,7 +24,7 @@ foreach(required IN ITEMS
     "MagazinePoseScope poseScope(m_magPoseLock)"
     "NeedsOriginalMagazineCapture(mode, m_magHold.grabRotationValid)"
     "GetLeftGripCenterWorld(gripWorld)"
-    "CanAcquireMagazine(gripPressed, dWell, kWellExtract)"
+    "SeatedMagazineContact(nativeContact, distance, bodyHeld, cooldown)"
     "CanAcquireMagazine(gripPressed, dPouch, kPouchExtract)"
     "distance3(offHand.aimPosition, well)"
     "memcpy(seq.wellAnchor, well, sizeof(seq.wellAnchor))"
@@ -58,3 +62,25 @@ if(original_projection LESS 0 OR NOT experimental_projection EQUAL -1)
     message(FATAL_ERROR "Original indicator projection must not depend on the experimental source-crop helper")
 endif()
 message(STATUS "Original v0.5.7.3 reload compatibility contracts passed")
+file(READ "${SOURCE_DIR}/src/input/WeaponAimSystem.cpp" weapon)
+string(FIND "${weapon}" "void WeaponAimSystem::NoteEquippedWeaponMesh(" metadata_start)
+string(FIND "${weapon}" "static bool DumpMeshBoneNames(" metadata_end)
+math(EXPR metadata_length "${metadata_end} - ${metadata_start}")
+string(SUBSTRING "${weapon}" ${metadata_start} ${metadata_length} metadata)
+foreach(forbidden IN ITEMS "vanillaOnly" "excluded (vanilla)")
+    string(FIND "${metadata}" "${forbidden}" found)
+    if(NOT found EQUAL -1)
+        message(FATAL_ERROR "Weapon-family blacklist returned in manual reload binding: ${forbidden}")
+    endif()
+endforeach()
+foreach(required IN ITEMS "ManualReloadScanCacheIndex(magIndex, validatedCount)" "m_clipBoneIndex.store(cachedIndex"
+        "ManualReloadRetryDue(currentIndex, nowMs, m_reloadScanRetryAfterMs)" "cachedIndex == -1 ? nowMs + 500 : 0")
+    string(FIND "${metadata}" "${required}" found)
+    if(found LESS 0)
+        message(FATAL_ERROR "Family-independent reload binding/retry missing: ${required}")
+    endif()
+endforeach()
+string(FIND "${weapon}" "choice.Consider(boneName, index)" selection)
+if(selection LESS 0)
+    message(FATAL_ERROR "Runtime reload selection bypasses the tested bone policy")
+endif()

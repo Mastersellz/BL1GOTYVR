@@ -1,4 +1,5 @@
 #include "HudBlitter.hpp"
+#include "FullscreenStages.hpp"
 
 #include "../core/VRMod.hpp"
 
@@ -375,10 +376,8 @@ bool HudBlitter::Render(ID3D11Device* device, ID3D11DeviceContext* context,
     context->IAGetInputLayout(&oldLayout);
     context->IAGetPrimitiveTopology(&oldTopology);
     ID3D11VertexShader* oldVs = nullptr;
-    ID3D11GeometryShader* oldGs = nullptr;
     ID3D11PixelShader* oldPs = nullptr;
     context->VSGetShader(&oldVs, nullptr, nullptr);
-    context->GSGetShader(&oldGs, nullptr, nullptr);
     context->PSGetShader(&oldPs, nullptr, nullptr);
     ID3D11ShaderResourceView* oldResources[2] = {};
     ID3D11SamplerState* oldSampler = nullptr;
@@ -389,6 +388,7 @@ bool HudBlitter::Render(ID3D11Device* device, ID3D11DeviceContext* context,
 
     // Full-screen passes overwrite every pixel (including transparent ones).
     // No clear/read-modify-write blend is needed for extraction or Blit.
+    FullscreenStages fullscreenStages(context);
     context->OMSetRenderTargets(1, &targetView, nullptr);
     context->OMSetBlendState(clearTarget ? nullptr : m_blend, nullptr, 0xFFFFFFFF);
     context->OMSetDepthStencilState(m_depthDisabled, 0);
@@ -403,7 +403,6 @@ bool HudBlitter::Render(ID3D11Device* device, ID3D11DeviceContext* context,
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->VSSetShader(m_vertexShader, nullptr, 0);
-    context->GSSetShader(nullptr, nullptr, 0);
     context->PSSetShader(pixelShader, nullptr, 0);
     ID3D11ShaderResourceView* resources[2] = {sourceView, secondaryView};
     context->PSSetShaderResources(0, 2, resources);
@@ -422,7 +421,6 @@ bool HudBlitter::Render(ID3D11Device* device, ID3D11DeviceContext* context,
     context->IASetInputLayout(oldLayout);
     context->IASetPrimitiveTopology(oldTopology);
     context->VSSetShader(oldVs, nullptr, 0);
-    context->GSSetShader(oldGs, nullptr, 0);
     context->PSSetShader(oldPs, nullptr, 0);
     context->PSSetShaderResources(0, 2, oldResources);
     context->PSSetSamplers(0, 1, &oldSampler);
@@ -435,7 +433,6 @@ bool HudBlitter::Render(ID3D11Device* device, ID3D11DeviceContext* context,
     Release(oldRasterizer);
     Release(oldLayout);
     Release(oldVs);
-    Release(oldGs);
     Release(oldPs);
     for (auto*& value : oldResources) Release(value);
     Release(oldSampler);

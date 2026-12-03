@@ -1,4 +1,6 @@
 #pragma once
+#include "ManualReloadGuard.hpp"
+#include "ManualReloadReadiness.hpp"
 
 #include <Windows.h>
 #include <atomic>
@@ -62,13 +64,24 @@ public:
             m_weaponIdentityValid.load(std::memory_order_acquire) &&
             evidence == m_localWeapon.load(std::memory_order_acquire);
     }
-    // Any weapon whose mesh exposes an identifiable magazine/clip bone gets the
-    // physical reload sequence.
-    bool IsManualReloadWeapon() const {
-        return m_clipBoneIndex.load(std::memory_order_acquire) >= 0 &&
-            m_weaponIdentityValid.load(std::memory_order_acquire) &&
-            m_localWeapon.load(std::memory_order_acquire) >= 0x10000;
+    // Any family (including launchers) with an identifiable reload piece gets
+    // the same physical sequence; unsupported/loading meshes retain native reload.
+    bool IsManualReloadWeapon() const;
+    bool IsPhysicalReloadReady() const;
+    bool ShouldSuppressVanillaReload(uintptr_t object);
+    void SetManualReloadReadiness(const ManualReloadReadiness& state);
+    bool IsEquippedWeaponLauncher() const { return m_equippedWeaponLauncher.load(std::memory_order_acquire); }
+    bool IsLauncherReloadGuardReady() const {
+        const uint64_t stamp = m_launcherReloadGuardAt.load(std::memory_order_acquire), now = GetTickCount64();
+        return LauncherReloadGuardFresh(m_localWeapon.load(std::memory_order_acquire),
+            m_launcherReloadGuardWeapon.load(std::memory_order_acquire), now, stamp);
     }
+    void SetLauncherReloadGuardReady(uintptr_t weapon, bool ready) {
+        m_launcherReloadGuardAt.store(0, std::memory_order_release);
+        m_launcherReloadGuardWeapon.store(weapon, std::memory_order_release);
+        m_launcherReloadGuardAt.store(ready ? GetTickCount64() : 0, std::memory_order_release);
+    }
+    bool ShouldBlockLauncherReload(uintptr_t object);
     int32_t GetClipBoneIndex() const {
         return m_clipBoneIndex.load(std::memory_order_acquire);
     }
@@ -173,12 +186,19 @@ private:
     std::atomic<uintptr_t> m_shotgunEvidenceWeapon{0};
     std::atomic<uintptr_t> m_lastWeaponMesh{0};
     mutable SRWLOCK m_reloadMetadataLock = SRWLOCK_INIT;
+    ManualReloadReadiness m_reloadReadiness; // Same lock as mesh/bone/count metadata.
+    uint64_t m_reloadScanRetryAfterMs = 0; // Protected by m_reloadMetadataLock.
     std::atomic<int32_t> m_clipBoneIndex{-1};
     std::atomic<int32_t> m_hammerBoneIndex{-1};
     std::atomic<int32_t> m_weaponBoneCount{-1};
     std::atomic<bool> m_equippedWeaponRevolver{false};
-    std::atomic<bool> m_reloadBlockerAttempted{false};
-    uintptr_t m_reloadBlockerTarget = 0;
+    std::atomic<bool> m_equippedWeaponLauncher{false};
+    std::atomic<uint64_t> m_launcherReloadGuardAt{0};
+    std::atomic<uintptr_t> m_launcherReloadGuardWeapon{0};
+    std::atomic<bool> m_reloadBlockerAttempted{false}; // True only after successful enable.
+    std::atomic<bool> m_reloadBlockerBusy{false};
+    std::atomic<uint64_t> m_reloadBlockerRetryAfterMs{0};
+    uintptr_t m_reloadBlockerTarget = 0; // Owned hook, including failed-enable cleanup pending.
     std::atomic<uint64_t> m_identityGeneration{0};
     std::atomic<bool> m_pawnIdentityValid{false};
     std::atomic<bool> m_weaponIdentityValid{false};

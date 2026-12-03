@@ -31,4 +31,25 @@ inline bool TrackingWorldToStage(const TrackingSpaceFrame& frame,
     return true;
 }
 
+inline bool TrackingStageVectorToWorld(const TrackingSpaceFrame& frame,
+                                       const Vec3& stageVector, Vec3& worldVector) {
+    Vec3 check;
+    if (!TrackingWorldToStage(frame, frame.anchor, check) ||
+        !std::isfinite(stageVector.x) || !std::isfinite(stageVector.y) || !std::isfinite(stageVector.z)) return false;
+    const auto local = RotateByQuat(frame.referenceRotation.conjugate(), stageVector);
+    const Vec3 ue{-local.z, local.x, local.y};
+    const float c = std::cos(frame.yaw), s = std::sin(frame.yaw);
+    const Vec3 result{(c * ue.x - s * ue.y) * frame.scale,
+                      (s * ue.x + c * ue.y) * frame.scale, ue.z * frame.scale};
+    if (!std::isfinite(result.x) || !std::isfinite(result.y) || !std::isfinite(result.z)) return false;
+    worldVector = result;
+    return true;
+}
+inline bool TrackingStageToWorld(const TrackingSpaceFrame& frame,
+                                 const Vec3& stage, Vec3& world) {
+    Vec3 delta;
+    if (!TrackingStageVectorToWorld(frame, stage - frame.referencePosition, delta)) return false;
+    world = frame.anchor + delta;
+    return true;
+}
 } // namespace bl1gotyvr::player

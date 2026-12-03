@@ -1,11 +1,14 @@
 #include "FrameLoop.hpp"
+#include "../render/FullscreenStages.hpp"
 #include "MotionPairTiming.hpp"
 #include "OpenXRContext.hpp"
+#include "SteamHudValidation.hpp"
 #include "FsrEasuShaderSource.h"
 #include "../core/VRMod.hpp"
 #include "../core/globals.hpp"
 #include "../core/CommandSystem.hpp"
 #include "../input/InputHook.hpp"
+#include "../input/ManualGrenadeBridge.hpp"
 #include "../player/ArmIKSystem.hpp"
 #include "../input/WeaponAimSystem.hpp"
 #include "../d3d11/D3D11Hooks.hpp"
@@ -25,6 +28,63 @@
 namespace bl1gotyvr { namespace xr {
 
 namespace {
+
+int64_t SteamDiagnosticQpc() {
+    LARGE_INTEGER tick;
+    QueryPerformanceCounter(&tick);
+    return tick.QuadPart;
+}
+
+int64_t SteamDiagnosticFrequency() {
+    static const int64_t frequency = [] {
+        LARGE_INTEGER value;
+        QueryPerformanceFrequency(&value);
+        return value.QuadPart;
+    }();
+    return frequency;
+}
+
+void LogSteamDiagnostics(const SteamDiagnosticWindow& w, int64_t frequency) {
+    if (!w.attempts) return;
+    const double seconds = frequency > 0 && w.lastQpc > w.firstQpc
+        ? double(w.lastQpc - w.firstQpc) / frequency : 0;
+    const auto rate = [seconds](uint64_t count) { return seconds > 0 ? count / seconds : 0; };
+    Log("[SteamVRDiag] mode=%s windowMs=%.1f submitted=%llu failed=%llu "
+        "newImages=%llu newPairs=%llu repeats=%llu skippedPublications=%llu "
+        "maxRepeatRun=%llu pumpHz=%.1f observedImageHz=%.1f observedPairHz=%.1f "
+        "newImageGapMs[avg/max]=%.2f/%.2f missingTiming=%llu eyePoseMismatches=%llu",
+        w.latest.native ? "SFR" : "AFR", seconds * 1000.0,
+        static_cast<unsigned long long>(w.submitted), static_cast<unsigned long long>(w.failures),
+        static_cast<unsigned long long>(w.newImages), static_cast<unsigned long long>(w.newPairs),
+        static_cast<unsigned long long>(w.repeats), static_cast<unsigned long long>(w.skippedPublications),
+        static_cast<unsigned long long>(w.maxRepeatRun), rate(w.submitted), rate(w.newImages), rate(w.newPairs),
+        w.newImageGap.Average(), w.newImageGap.maximum,
+        static_cast<unsigned long long>(w.missingTiming), static_cast<unsigned long long>(w.eyePoseMismatches));
+    Log("[SteamVRDiag] pair=%llu publication=%llu poseGeneration=%llu/%llu "
+        "poseCpuAgeMs[avg/max]=%.2f/%.2f captureCpuAgeMs[avg/max]=%.2f/%.2f "
+        "eyeCaptureGapMs[avg/max]=%.2f/%.2f readyAgeMs[avg/max]=%.2f/%.2f "
+        "predictionGapMs[avg/max]=%.2f/%.2f lockWaitMs[avg/max]=%.2f/%.2f "
+        "endFrameCpuMs[avg/max]=%.2f/%.2f ageSamples[pose/capture/ready/prediction]=%llu/%llu/%llu/%llu",
+        static_cast<unsigned long long>(w.latest.pair), static_cast<unsigned long long>(w.latest.publication),
+        static_cast<unsigned long long>(w.latest.pose[0].generation),
+        static_cast<unsigned long long>(w.latest.pose[1].generation),
+        w.poseCpuAge.Average(), w.poseCpuAge.maximum, w.captureCpuAge.Average(), w.captureCpuAge.maximum,
+        w.eyeCaptureGap.Average(), w.eyeCaptureGap.maximum, w.readyAge.Average(), w.readyAge.maximum,
+        w.predictionGap.Average(), w.predictionGap.maximum, w.lockWait.Average(), w.lockWait.maximum,
+        w.endFrameCpu.Average(), w.endFrameCpu.maximum,
+        static_cast<unsigned long long>(w.poseCpuAge.count),
+        static_cast<unsigned long long>(w.captureCpuAge.count),
+        static_cast<unsigned long long>(w.readyAge.count),
+        static_cast<unsigned long long>(w.predictionGap.count));
+    Log("[SteamVRDiag] liveVsImageDeg[avg/max]=%.3f/%.3f liveVsImageCm[avg/max]=%.3f/%.3f "
+        "ticketVsSubmittedDeg[avg/max]=%.4f/%.4f ticketVsSubmittedCm[avg/max]=%.4f/%.4f "
+        "poseSamples[live/ticket]=%llu/%llu (live delta is reprojection demand, not an error)",
+        w.liveDegrees.Average(), w.liveDegrees.maximum, w.liveCentimeters.Average(), w.liveCentimeters.maximum,
+        w.ticketDegrees.Average(), w.ticketDegrees.maximum,
+        w.ticketCentimeters.Average(), w.ticketCentimeters.maximum,
+        static_cast<unsigned long long>(w.liveDegrees.count),
+        static_cast<unsigned long long>(w.ticketDegrees.count));
+}
 
 uint32_t AsUintBits(float value) {
     uint32_t bits = 0;
@@ -83,6 +143,7 @@ void FrameLoop::Initialize() {
     m_theaterRecoveryTickets = 0;
     m_terminalMissingWeaponPresents = 0;
     m_theaterFallbackActive = false;
+    m_pauseMenuActive = false;
     m_hasSubmittedStereoProjection = false;
     m_lastNativeMultiviewGeneration = 0;
     AcquireSRWLockExclusive(&m_steamSubmissionLock);
@@ -93,6 +154,8 @@ void FrameLoop::Initialize() {
     m_steamSubmittedReticleSerial = 0;
     m_steamTheaterActive = false;
     m_steamTheaterAspect = 1.0f;
+    m_steamPublicationSerial = 0;
+    m_steamPublishedPair = {};
     ReleaseSRWLockExclusive(&m_steamSubmissionLock);
     m_desktopCaptureMask = 0;
     m_desktopPairSerial = 0;
@@ -138,24 +201,45 @@ DWORD WINAPI FrameLoop::WaitWorkerProc(void* context) {
     auto& xr = OpenXRContext::Instance();
     if (xr.IsSteamRuntime()) {
         Log("[FrameLoop] SteamVR compositor pump started");
+        Log("[SteamVRDiag] Enabled: CPU QPC ages, XR prediction gaps and frozen-view checks; "
+            "180-attempt summaries only, no frame scheduling changes");
+        SteamFrameDiagnostics diagnostics;
+        const int64_t qpcFrequency = SteamDiagnosticFrequency();
         uint64_t submittedFrames = 0;
         while (!frameLoop->m_waitWorkerStop.load(std::memory_order_acquire)) {
             if (!xr.WaitForFrame()) {
-                if (xr.NeedsRecovery()) return 0;
+                if (xr.NeedsRecovery()) {
+                    LogSteamDiagnostics(diagnostics.Window(), qpcFrequency);
+                    return 0;
+                }
                 Sleep(10);
                 continue;
             }
             if (!xr.BeginFrame()) {
-                if (xr.NeedsRecovery()) return 0;
+                if (xr.NeedsRecovery()) {
+                    LogSteamDiagnostics(diagnostics.Window(), qpcFrequency);
+                    return 0;
+                }
                 Sleep(1);
                 continue;
             }
 
             const bool located = xr.ShouldRender() && xr.LocateViews();
+            XrView liveViews[2] = {};
+            float livePosition[3] = {}, liveRotation[4] = {};
+            const bool liveValid = located && xr.GetPoseSnapshot(livePosition, liveRotation, liveViews);
+            const int64_t lockStartQpc = SteamDiagnosticQpc();
             AcquireSRWLockShared(&frameLoop->m_steamSubmissionLock);
+            const int64_t beforeEndQpc = SteamDiagnosticQpc();
             const bool recovering = xr.NeedsRecovery();
             const bool submitProjection = !recovering && located &&
                 frameLoop->m_steamSubmittedViewsValid;
+            const bool diagnoseProjection = submitProjection && !frameLoop->m_steamTheaterActive;
+            // Copy metadata while holding the same lock as image publication.
+            const SteamPublishedPair diagnosticPair = frameLoop->m_steamPublishedPair;
+            const XrView diagnosticViews[2] = {
+                frameLoop->m_steamSubmittedViews[0], frameLoop->m_steamSubmittedViews[1]};
+            const XrTime displayTime = xr.GetPredictedDisplayTime();
             const bool submitted = recovering
                 ? xr.EndFrame(false)
                 : located && frameLoop->m_steamTheaterActive
@@ -167,14 +251,30 @@ DWORD WINAPI FrameLoop::WaitWorkerProc(void* context) {
                     submitProjection ? frameLoop->m_steamSubmittedHudSerial : 0,
                     submitProjection && frameLoop->m_steamSubmittedReticle,
                     submitProjection ? frameLoop->m_steamSubmittedReticleSerial : 0);
+            const int64_t afterEndQpc = SteamDiagnosticQpc();
             ReleaseSRWLockShared(&frameLoop->m_steamSubmissionLock);
+            if (diagnoseProjection) {
+                diagnostics.Observe(diagnosticPair, diagnosticViews, liveViews, liveValid,
+                    displayTime, beforeEndQpc, afterEndQpc, lockStartQpc, qpcFrequency, submitted);
+                if (diagnostics.Window().attempts >= 180) {
+                    LogSteamDiagnostics(diagnostics.Window(), qpcFrequency);
+                    diagnostics.ClearWindow();
+                }
+            } else {
+                // Do not mix theater/idle time into gameplay cadence averages.
+                diagnostics.Pause();
+            }
             if (submitted && submitProjection &&
                 (++submittedFrames <= 5 || submittedFrames % 600 == 0)) {
                 Log("[FrameLoop] SteamVR compositor pump submitted frame (count=%llu)",
                     static_cast<unsigned long long>(submittedFrames));
             }
-            if (xr.NeedsRecovery()) return 0;
+            if (xr.NeedsRecovery()) {
+                LogSteamDiagnostics(diagnostics.Window(), qpcFrequency);
+                return 0;
+            }
         }
+        LogSteamDiagnostics(diagnostics.Window(), qpcFrequency);
         return 0;
     }
 
@@ -245,6 +345,7 @@ bool FrameLoop::PrepareForOpenXRRecovery() {
     m_theaterRecoveryTickets = 0;
     m_terminalMissingWeaponPresents = 0;
     m_theaterFallbackActive = false;
+    m_pauseMenuActive = false;
     m_submissionViewsValid = false;
     AcquireSRWLockExclusive(&m_steamSubmissionLock);
     m_steamSubmittedViewsValid = false;
@@ -254,6 +355,8 @@ bool FrameLoop::PrepareForOpenXRRecovery() {
     m_steamSubmittedReticleSerial = 0;
     m_steamTheaterActive = false;
     m_steamTheaterAspect = 1.0f;
+    m_steamPublicationSerial = 0;
+    m_steamPublishedPair = {};
     ReleaseSRWLockExclusive(&m_steamSubmissionLock);
     m_submissionRightAimValid = false;
     Log("[FrameLoop] OpenXR frame state reset for session recovery");
@@ -620,7 +723,7 @@ bool FrameLoop::BlitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* sourc
         return false;
     }
 
-    ID3D11RenderTargetView* oldTarget = nullptr;
+    ID3D11RenderTargetView* oldTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* oldDepth = nullptr;
     ID3D11VertexShader* oldVS = nullptr;
     ID3D11PixelShader* oldPS = nullptr;
@@ -637,7 +740,8 @@ bool FrameLoop::BlitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* sourc
     D3D11_PRIMITIVE_TOPOLOGY oldTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     D3D11_VIEWPORT oldViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
     UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    context->OMGetRenderTargets(1, &oldTarget, &oldDepth);
+    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                oldTargets, &oldDepth);
     context->RSGetViewports(&viewportCount, oldViewports);
     context->VSGetShader(&oldVS, nullptr, nullptr);
     context->PSGetShader(&oldPS, nullptr, nullptr);
@@ -650,6 +754,7 @@ bool FrameLoop::BlitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* sourc
     context->OMGetDepthStencilState(&oldDepthState, &oldStencilRef);
     context->RSGetState(&oldRasterizerState);
 
+    render::FullscreenStages fullscreenStages(context);
     D3D11_VIEWPORT viewport = {};
     viewport.Width = static_cast<float>(destinationDesc.Width);
     viewport.Height = static_cast<float>(destinationDesc.Height);
@@ -997,7 +1102,8 @@ bool FrameLoop::BlitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* sourc
 
     ID3D11ShaderResourceView* nullResource = nullptr;
     context->PSSetShaderResources(0, 1, &nullResource);
-    context->OMSetRenderTargets(1, &oldTarget, oldDepth);
+    context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+                                oldTargets, oldDepth);
     context->RSSetViewports(viewportCount, oldViewports);
     context->IASetInputLayout(oldLayout);
     context->IASetPrimitiveTopology(oldTopology);
@@ -1010,7 +1116,7 @@ bool FrameLoop::BlitTexture(ID3D11DeviceContext* context, ID3D11Texture2D* sourc
     context->OMSetDepthStencilState(oldDepthState, oldStencilRef);
     context->RSSetState(oldRasterizerState);
 
-    if (oldTarget) oldTarget->Release();
+    for (auto* oldTarget : oldTargets) if (oldTarget) oldTarget->Release();
     if (oldDepth) oldDepth->Release();
     if (oldVS) oldVS->Release();
     if (oldPS) oldPS->Release();
@@ -1269,7 +1375,7 @@ bool FrameLoop::CopyTextureToEye(ID3D11DeviceContext* context, ID3D11Texture2D* 
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo = { XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO };
     XrResult r = xrAcquireSwapchainImage(eyeData.swapchain, &acquireInfo, &imageIndex);
-    if (!xr.ObserveFrameResult("xrAcquireSwapchainImage(eye)", r)) {
+    if (!xr.ObserveFrameResult("xrAcquireSwapchainImage(eye)", r) || r != XR_SUCCESS) {
         return false;
     }
 
@@ -1365,8 +1471,11 @@ bool FrameLoop::AcquireRenderTicket(StereoRenderTicket& ticket) {
     float currentHeadPosition[3] = {};
     float currentHeadRotation[4] = {};
     XrView currentViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    SteamPoseStamp steamPoseStamp = {};
+    TrackingPoseStamp trackingPoseStamp={};
     const bool currentPoseValid = openXR.GetPoseSnapshot(
-        currentHeadPosition, currentHeadRotation, currentViews);
+        currentHeadPosition, currentHeadRotation, currentViews,
+        openXR.IsSteamRuntime() ? &steamPoseStamp : nullptr,nullptr,&trackingPoseStamp);
     input::ControllerState controllers[2] = {};
     uint64_t controllerGeneration = 0;
     input::XRInput::Instance().GetControllerSnapshot(
@@ -1392,6 +1501,8 @@ bool FrameLoop::AcquireRenderTicket(StereoRenderTicket& ticket) {
         m_activePair.controllerGeneration = controllerGeneration;
         m_activePair.views[0] = currentViews[0];
         m_activePair.views[1] = currentViews[1];
+        m_activePair.steamPoseStamp = steamPoseStamp;
+        m_activePair.trackingPoseStamp=trackingPoseStamp;
         // The OpenXR aim pose is the immutable laser, reticle and ballistic ray.
         // Legacy per-weapon profiles only describe old visual calibration data.
         m_activePair.aimPitchDegrees = 0.0f;
@@ -1415,6 +1526,7 @@ bool FrameLoop::AcquireRenderTicket(StereoRenderTicket& ticket) {
     }
     ticket = m_activePair;
     ticket.eye = m_nextRenderEye;
+    input::SetManualGrenadeRenderPhase(ticket.pairSerial, ticket.eye, true);
     ReleaseSRWLockExclusive(&m_stereoPairLock);
     return true;
 }
@@ -1443,6 +1555,7 @@ void FrameLoop::CommitRenderedEye(const StereoRenderTicket& ticket) {
         m_renderedTicketRead = m_renderedTicketWrite = m_renderedTicketCount = 0;
         m_nextRenderEye = 0;
         m_activePair = {};
+        input::SetManualGrenadeRenderPhase(0, 0, false);
         ReleaseSRWLockExclusive(&m_stereoPairLock);
         Log("[FrameLoop] Stereo pair dropped: rendered-ticket queue overflow");
         return;
@@ -1453,6 +1566,10 @@ void FrameLoop::CommitRenderedEye(const StereoRenderTicket& ticket) {
     m_activePair = ticket;
     m_nextRenderEye = ticket.eye ^ 1;
     if (ticket.eye == 1) m_activePair.valid = false;
+    // Announce the NEXT tick's phase now, not in Draw: PlayerTick runs before
+    // AcquireRenderTicket. Otherwise the right tick could move a new left pose.
+    input::SetManualGrenadeRenderPhase(ticket.eye == 0 ? ticket.pairSerial : m_nextPairSerial,
+        m_nextRenderEye, true);
     ReleaseSRWLockExclusive(&m_stereoPairLock);
 }
 
@@ -1697,9 +1814,10 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
                                 ID3D11Texture2D* finalFrame,
                                 ID3D11Texture2D* worldFrame,
                                 uint64_t pairSerial) {
-    if (m_hudWorldValidated) return true;
-    if (!device || !context || !finalFrame || !worldFrame ||
-        pairSerial < m_nextHudValidationPair) return false;
+    if (!device || !context || !finalFrame || !worldFrame) return false;
+    // A successful menu/loading snapshot is not a lifetime guarantee for the
+    // gameplay world. Recheck periodically without blocking the render thread.
+    if (pairSerial < m_nextHudValidationPair) return m_hudWorldValidated;
 
     D3D11_TEXTURE2D_DESC finalDesc = {}, worldDesc = {};
     finalFrame->GetDesc(&finalDesc);
@@ -1713,6 +1831,8 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
     if (!supportedFormat || finalDesc.Width != worldDesc.Width ||
         finalDesc.Height != worldDesc.Height || finalDesc.Format != worldDesc.Format ||
         finalDesc.SampleDesc.Count != 1 || worldDesc.SampleDesc.Count != 1) {
+        m_hudWorldValidated = false;
+        m_pendingHudValidationPair = 0;
         m_nextHudValidationPair = pairSerial + 120;
         return false;
     }
@@ -1724,6 +1844,8 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
         recreate = current.Format != finalDesc.Format;
     }
     if (recreate) {
+        m_pendingHudValidationPair = 0;
+        m_hudWorldValidated = false;
         if (m_hudValidationTexture) {
             m_hudValidationTexture->Release();
             m_hudValidationTexture = nullptr;
@@ -1756,26 +1878,25 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
         }
     }
 
-    if (recreate) m_pendingHudValidationPair = 0;
     if (!m_pendingHudValidationPair) {
-    for (UINT y = 0; y < 4; ++y) {
-        for (UINT x = 0; x < 4; ++x) {
-            constexpr UINT sampleNumerators[4] = {1, 3, 4, 7};
-            const UINT sourceX = (std::min)(finalDesc.Width - 1,
-                (sampleNumerators[x] * finalDesc.Width) / 8);
-            const UINT sourceY = (std::min)(finalDesc.Height - 1,
-                (sampleNumerators[y] * finalDesc.Height) / 8);
-            const D3D11_BOX sample = {
-                sourceX, sourceY, 0, sourceX + 1, sourceY + 1, 1};
-            context->CopySubresourceRegion(
-                m_hudValidationTexture, 0, x, y, 0, worldFrame, 0, &sample);
-            context->CopySubresourceRegion(
-                m_hudValidationTexture, 0, x + 4, y, 0, finalFrame, 0, &sample);
+        for (UINT y = 0; y < 4; ++y) {
+            for (UINT x = 0; x < 4; ++x) {
+                constexpr UINT sampleNumerators[4] = {1, 3, 4, 7};
+                const UINT sourceX = (std::min)(finalDesc.Width - 1,
+                    (sampleNumerators[x] * finalDesc.Width) / 8);
+                const UINT sourceY = (std::min)(finalDesc.Height - 1,
+                    (sampleNumerators[y] * finalDesc.Height) / 8);
+                const D3D11_BOX sample = {
+                    sourceX, sourceY, 0, sourceX + 1, sourceY + 1, 1};
+                context->CopySubresourceRegion(
+                    m_hudValidationTexture, 0, x, y, 0, worldFrame, 0, &sample);
+                context->CopySubresourceRegion(
+                    m_hudValidationTexture, 0, x + 4, y, 0, finalFrame, 0, &sample);
+            }
         }
-    }
-    context->CopyResource(m_hudValidationStaging, m_hudValidationTexture);
-    m_pendingHudValidationPair = pairSerial;
-    return false;
+        context->CopyResource(m_hudValidationStaging, m_hudValidationTexture);
+        m_pendingHudValidationPair = pairSerial;
+        return m_hudWorldValidated;
     }
 
     // Poll on a later Present without flushing or stalling the render thread.
@@ -1783,10 +1904,11 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     const HRESULT mapResult = context->Map(m_hudValidationStaging, 0,
         D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-    if (mapResult == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+    if (mapResult == DXGI_ERROR_WAS_STILL_DRAWING) return m_hudWorldValidated;
     const uint64_t sampledPair = m_pendingHudValidationPair;
     m_pendingHudValidationPair = 0;
     if (FAILED(mapResult)) {
+        m_hudWorldValidated = false;
         m_nextHudValidationPair = pairSerial + 120;
         return false;
     }
@@ -1817,18 +1939,20 @@ bool FrameLoop::ValidateHudPair(ID3D11Device* device,
     worldAverage /= 48.0f;
     finalAverage /= 48.0f;
     differenceAverage /= 16.0f;
-    const bool valid = worldAverage >= 0.015f && finalAverage >= 0.015f &&
+    const bool measuredValid = worldAverage >= 0.015f && finalAverage >= 0.015f &&
         differenceAverage >= 0.0002f && differenceAverage <= 0.30f &&
         changedSamples >= 1 && changedSamples <= 12;
+    const bool steamRetained = !measuredValid && RetainSteamHudSnapshot(
+        OpenXRContext::Instance().IsSteamRuntime(), m_hudWorldValidated,
+        worldAverage, finalAverage, differenceAverage, changedSamples);
+    const bool valid = measuredValid || steamRetained;
     Log("[HUD] Pre-HUD validation: pair=%llu world=%.4f final=%.4f "
-        "difference=%.4f changed=%u/16 valid=%d",
+        "difference=%.4f changed=%u/16 valid=%d measured=%d steamRetained=%d",
         static_cast<unsigned long long>(sampledPair), worldAverage, finalAverage,
-        differenceAverage, changedSamples, valid ? 1 : 0);
-    if (valid) {
-        m_hudWorldValidated = true;
-    } else {
-        m_nextHudValidationPair = pairSerial + 120;
-    }
+        differenceAverage, changedSamples, valid ? 1 : 0,
+        measuredValid ? 1 : 0, steamRetained ? 1 : 0);
+    m_hudWorldValidated = valid;
+    m_nextHudValidationPair = pairSerial + 120;
     return valid;
 }
 
@@ -2124,6 +2248,7 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
 
     auto& xr = OpenXRContext::Instance();
     const bool steamCompositorPump = xr.IsSteamRuntime();
+    const int64_t nativeCaptureQpc = steamCompositorPump ? SteamDiagnosticQpc() : 0;
     bool xrFrameBegun = false;
     bool preparedWaitConsumed = false;
     if (!steamCompositorPump) {
@@ -2147,7 +2272,6 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
         nativeWorld->AddRef();
     }
     ReleaseSRWLockShared(&m_captureLock);
-    ID3D11Texture2D* worldSource = nativeWorld ? nativeWorld : source;
 
     ID3D11RenderTargetView* boundTarget = nullptr;
     ID3D11DepthStencilView* boundDepth = nullptr;
@@ -2172,9 +2296,17 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
     m_submissionViewsValid = true;
     m_submissionProjectionCorrection = ticket.projectionCorrection;
     m_submissionRenderAspect = ticket.renderAspect;
+    m_submissionRightAimValid = ticket.rightAimValid;
+    memcpy(m_submissionRightAimPosition, ticket.rightAimPosition,
+           sizeof(m_submissionRightAimPosition));
+    memcpy(m_submissionRightAimRotation, ticket.rightAimRotation,
+           sizeof(m_submissionRightAimRotation));
+    m_submissionAimPitchDegrees = ticket.aimPitchDegrees;
+    m_submissionAimYawDegrees = ticket.aimYawDegrees;
+    m_submissionAimConvergenceMeters = ticket.aimConvergenceMeters;
     bool hudExtracted = false;
     bool directHud = false;
-    if (nativeWorld && ValidateHudPair(
+    if (!xr.UsesFinalFrameHud() && nativeWorld && ValidateHudPair(
             device, context, source, nativeWorld, ticket.pairSerial)) {
         directHud = xr.ShouldBakeHud() &&
             (sourceDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
@@ -2225,20 +2357,29 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
                             1.0f, ticket.pairSerial);
     m_compositorReticleActive = reticlePrepared;
     const bool bakeHud = hudExtracted && xr.ShouldBakeHud();
-    const bool hudQuadPrepared = hudExtracted && xr.ShouldSeparateHud() &&
+    bool hudQuadPrepared = hudExtracted && xr.ShouldSeparateHud() &&
         (steamCompositorPump || xrFrameBegun) &&
-        xr.PrepareHudTexture(m_hudExtractionTexture, ticket.pairSerial);
+        xr.PrepareHudTexture(m_hudExtractionTexture, ticket.pairSerial,
+                             renderedViews, ticket.steamPoseStamp.displayTime);
     ID3D11Texture2D* bakedHud = bakeHud
         ? (directHud ? source : m_hudExtractionTexture) : nullptr;
+    // A snapshot's existence does not establish that it contains the world.
+    // Keep the complete final image until validation AND HUD placement succeed.
+    ID3D11Texture2D* worldSource = (bakeHud || hudQuadPrepared) ? nativeWorld : source;
     m_submittingNativeEyes = true;
-    const bool leftOk = (steamCompositorPump || xrFrameBegun) &&
+    bool leftOk = (steamCompositorPump || xrFrameBegun) &&
         CopyTextureToEye(context, worldSource, 0,
                          true, leftSource, bakedHud, false, false,
                          directHud ? nativeWorld : nullptr);
-    const bool rightOk = leftOk &&
+    bool rightOk = leftOk &&
         CopyTextureToEye(context, worldSource, 1,
-                         true, rightSource, bakedHud, false, false,
+                          true, rightSource, bakedHud, false, false,
                          directHud ? nativeWorld : nullptr);
+    if (worldSource != source && (!leftOk || !rightOk) && !xr.NeedsRecovery()) {
+        hudQuadPrepared = false;
+        leftOk = CopyTextureToEye(context, source, 0, true, leftSource);
+        rightOk = leftOk && CopyTextureToEye(context, source, 1, true, rightSource);
+    }
     m_submittingNativeEyes = false;
     if (sourceBound) context->OMSetRenderTargets(1, &boundTarget, boundDepth);
     if (boundTarget) boundTarget->Release();
@@ -2256,7 +2397,22 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
         m_steamSubmittedReticle = reticlePrepared;
         m_steamSubmittedReticleSerial = reticlePrepared ? ticket.pairSerial : 0;
         m_steamTheaterActive = false;
+        m_steamPublishedPair = {};
+        m_steamPublishedPair.publication = ++m_steamPublicationSerial;
+        m_steamPublishedPair.pair = ticket.pairSerial;
+        m_steamPublishedPair.native = true;
+        m_steamPublishedPair.pose[0] = m_steamPublishedPair.pose[1] = ticket.steamPoseStamp;
+        m_steamPublishedPair.captureQpc[0] = m_steamPublishedPair.captureQpc[1] = nativeCaptureQpc;
+        m_steamPublishedPair.publishedQpc = SteamDiagnosticQpc();
+        m_steamPublishedPair.ticketViews[0] = ticket.views[leftSource];
+        m_steamPublishedPair.ticketViews[1] = ticket.views[rightSource];
         submitted = true;
+    } else if (steamCompositorPump) {
+        // Released images have already changed, even though the new view
+        // metadata was not published. Do not replay them with the old pair.
+        m_steamSubmittedViewsValid = false;
+        m_steamTheaterActive = false;
+        xr.RequestRecovery("partial SteamVR native stereo upload", XR_ERROR_RUNTIME_FAILURE);
     } else if (!steamCompositorPump && xrFrameBegun) {
         submitted = xr.EndFrame(leftOk && rightOk,
                                 leftOk && rightOk ? submittedViews : nullptr,
@@ -2272,6 +2428,7 @@ bool FrameLoop::TrySubmitNativeMultiviewFrame(
 
     m_compositorReticleActive = false;
     m_submissionViewsValid = false;
+    m_submissionRightAimValid = false;
     if (nativeWorld) nativeWorld->Release();
     if (submitted) {
         m_lastNativeMultiviewGeneration = generation;
@@ -2294,6 +2451,7 @@ void FrameLoop::ResetStereoPair() {
     AcquireSRWLockExclusive(&m_stereoPairLock);
     m_nextRenderEye = 0;
     m_activePair = {};
+    input::SetManualGrenadeRenderPhase(0, 0, false);
     m_renderedTicketRead = 0;
     m_renderedTicketWrite = 0;
     m_renderedTicketCount = 0;
@@ -2712,6 +2870,43 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
     auto& xr = OpenXRContext::Instance();
     if (m_poseSeeded && xr.GetPredictedDisplayTime() != 0)
         input::InputHook::Instance().UpdateState(xr.GetPredictedDisplayTime());
+
+    // Pause is authoritative even with a valid pawn or a late/mismatched native
+    // ticket. Handle it before stereo validation and never reconstruct/crop its UI.
+    const auto pauseObservation = camera::GetGamePauseObservation();
+    const bool paused = pauseObservation.IsPaused();
+    const auto pauseTransition = GetPauseMenuTransition(m_pauseMenuActive, paused);
+    if (pauseTransition != PauseMenuTransition::None) {
+        m_pauseMenuActive = paused;
+        m_theaterFallbackActive = paused;
+        m_theaterRecoveryTickets = 0;
+        m_missingTicketPresents = 0;
+        ResetStereoPair();
+        camera::DiscardCompletedNativeMultiviewFrame();
+        Log("[FrameLoop] Pause menu %s: %s", paused ? "entered" : "left",
+            paused ? "full backbuffer theater" : "fresh stereo pair requested");
+    }
+    if (paused) {
+        camera::DiscardCompletedNativeMultiviewFrame();
+        // VR may have been initialized while already paused. With Draw left
+        // vanilla there are no stereo tickets to seed the usual startup path.
+        xr.PollSessionEvents();
+        if (!m_poseSeeded && xr.WaitForFrame() && xr.BeginFrame()) {
+            input::InputHook::Instance().UpdateState(xr.GetPredictedDisplayTime());
+            m_poseSeeded = xr.ShouldRender() && xr.LocateViews();
+            xr.EndFrame(false);
+            StartWaitWorker();
+        }
+        // No stereo ticket: force the existing flatSource=true full-frame path.
+        const bool submitted = TrySubmitTheaterFrame(device, context, swapChain);
+        camera::TracePauseMenuRender(true, pauseObservation, {.route = "pause-theater",
+            .submitted = submitted ? 1 : 0, .frame = m_frameCount, .theater = m_theaterFallbackActive,
+            .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
+        ++m_frameCount;
+        g_currentEye = -1;
+        return;
+    }
+
     StereoRenderTicket renderedTicket = {};
     bool hasRenderedTicket = ConsumeRenderedTicket(renderedTicket);
     camera::CompletedNativeMultiviewFrame nativeFrame = {};
@@ -2752,6 +2947,10 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
                 static_cast<unsigned long long>(count));
         }
         ResetStereoPair();
+        camera::TracePauseMenuRender(true, pauseObservation, {.route = "native-ticket-mismatch",
+            .ticket = hasRenderedTicket ? 1 : 0, .eye = renderedTicket.eye, .pair = renderedTicket.pairSerial,
+            .frame = m_frameCount, .theater = m_theaterFallbackActive,
+            .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
         ++m_frameCount;
         g_currentEye = -1;
         return;
@@ -2824,9 +3023,14 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
         m_theaterRecoveryTickets = 0;
         // UE3's final AER pass owns the freshest mono UI. Updating the quad
         // from both passes can alternate terminal content at headset rate.
+        int submitted = -1;
         if (!hasRenderedTicket || renderedTicket.eye == 1)
-            TrySubmitTheaterFrame(device, context, swapChain,
-                                  hasRenderedTicket ? &renderedTicket : nullptr);
+            submitted = TrySubmitTheaterFrame(device, context, swapChain,
+                hasRenderedTicket ? &renderedTicket : nullptr) ? 1 : 0;
+        camera::TracePauseMenuRender(true, pauseObservation, {.route = "non-gameplay-theater",
+            .ticket = hasRenderedTicket ? 1 : 0, .eye = hasRenderedTicket ? renderedTicket.eye : -1,
+            .submitted = submitted, .pair = renderedTicket.pairSerial, .frame = m_frameCount,
+            .theater = m_theaterFallbackActive, .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
         ++m_frameCount;
         g_currentEye = -1;
         return;
@@ -2839,7 +3043,11 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
             m_theaterRecoveryTickets >= kTheaterExitStableTickets &&
             renderedTicket.eye == 1;
         if (!stablePairBoundary) {
-            TrySubmitTheaterFrame(device, context, swapChain, &renderedTicket);
+            const bool submitted = TrySubmitTheaterFrame(device, context, swapChain, &renderedTicket);
+            camera::TracePauseMenuRender(true, pauseObservation, {.route = "recovering-theater",
+                .ticket = 1, .eye = renderedTicket.eye, .submitted = submitted ? 1 : 0,
+                .pair = renderedTicket.pairSerial, .frame = m_frameCount, .theater = m_theaterFallbackActive,
+                .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
             ++m_frameCount;
             g_currentEye = -1;
             return;
@@ -2866,9 +3074,11 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
             xr.EndFrame(false);
             StartWaitWorker();
         }
+        int traceSubmitted = -1;
         constexpr uint32_t kTheaterEntryDelay = 2;
         if (m_poseSeeded && m_missingTicketPresents >= kTheaterEntryDelay) {
             const bool submitted = TrySubmitTheaterFrame(device, context, swapChain);
+            traceSubmitted = submitted ? 1 : 0;
             if (submitted && !m_theaterFallbackActive) {
                 m_theaterFallbackActive = true;
                 m_theaterRecoveryTickets = 0;
@@ -2883,11 +3093,18 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
                     m_hasSubmittedStereoProjection ? 1 : 0);
             }
         }
+        camera::TracePauseMenuRender(true, pauseObservation, {.route = "missing-ticket",
+            .ticket = 0, .submitted = traceSubmitted, .frame = m_frameCount, .theater = m_theaterFallbackActive,
+            .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
         ++m_frameCount;
         g_currentEye = -1;
         return;
     }
 
+    camera::TracePauseMenuRender(true, pauseObservation, {.route = "stereo-ticket",
+        .ticket = 1, .eye = renderedTicket.eye, .pair = renderedTicket.pairSerial,
+        .frame = m_frameCount, .theater = m_theaterFallbackActive,
+        .recovery = m_theaterRecoveryTickets, .missing = m_missingTicketPresents});
     const bool nativeSfrMode = config::IsSameFrameStereoEnabled() &&
         camera::IsNativeMultiviewActive();
     render::FrameProfiler::Scope performance(m_frameProfiler, device, context,
@@ -3227,6 +3444,7 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
     backbuffer->Release();
 
     XrView capturedPairViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    SteamPublishedPair steamCapturedPair = {};
     AcquireSRWLockExclusive(&m_captureLock);
     if (renderEye == 0 || m_capturePairSerial != renderedTicket.pairSerial) {
         m_capturePairSerial = renderedTicket.pairSerial;
@@ -3235,6 +3453,11 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
         m_eyeCaptureWasBackbuffer[0] = m_eyeCaptureWasBackbuffer[1] = false;
         m_capturePairViews[0] = renderedTicket.views[0];
         m_capturePairViews[1] = renderedTicket.views[1];
+        if (xr.IsSteamRuntime()) {
+            m_steamCapturePose[0] = m_steamCapturePose[1] = {};
+            m_steamCaptureQpc[0] = m_steamCaptureQpc[1] = 0;
+            m_steamCaptureTicketViews[0] = m_steamCaptureTicketViews[1] = {};
+        }
         m_captureWidth = captureDesc.Width;
         m_captureHeight = captureDesc.Height;
         m_captureFormat = captureDesc.Format;
@@ -3252,6 +3475,11 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
         m_eyeCaptureSerial[renderEye] = renderedTicket.pairSerial;
         m_eyeCaptureWasBackbuffer[renderEye] = finalIsBackbuffer;
         m_eyeCaptureMask |= static_cast<uint8_t>(1u << renderEye);
+        if (xr.IsSteamRuntime()) {
+            m_steamCapturePose[renderEye] = renderedTicket.steamPoseStamp;
+            m_steamCaptureQpc[renderEye] = SteamDiagnosticQpc();
+            m_steamCaptureTicketViews[renderEye] = renderedTicket.views[renderEye];
+        }
     }
 
     bool completePair = capturedEye && m_eyeCaptureMask == 0x3u &&
@@ -3260,6 +3488,14 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
     if (completePair) {
         capturedPairViews[0] = m_capturePairViews[0];
         capturedPairViews[1] = m_capturePairViews[1];
+        if (xr.IsSteamRuntime()) {
+            steamCapturedPair.pair = renderedTicket.pairSerial;
+            for (int eye = 0; eye < 2; ++eye) {
+                steamCapturedPair.pose[eye] = m_steamCapturePose[eye];
+                steamCapturedPair.captureQpc[eye] = m_steamCaptureQpc[eye];
+                steamCapturedPair.ticketViews[eye] = m_steamCaptureTicketViews[eye];
+            }
+        }
     }
     ReleaseSRWLockExclusive(&m_captureLock);
     bool leftOk = false;
@@ -3393,21 +3629,25 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
             worldDesc[1].Format == finalDesc[1].Format &&
             worldDesc[1].SampleDesc.Count == 1;
         // Eye 1 is the final AER pass and therefore owns the freshest mono HUD.
-        if (worldPairMatches && ValidateHudPair(
+        const bool worldPairValidated = worldPairMatches && ValidateHudPair(
                 device, context, m_eyeTextures[1], m_worldBeforeHudTextures[1],
-                renderedTicket.pairSerial) &&
+                renderedTicket.pairSerial);
+        if (worldPairValidated &&
             EnsureHudExtractionTexture(device, m_eyeTextures[1])) {
             const bool extracted = render::HudBlitter::Instance().ExtractDifference(
                 device, context, m_eyeTextures[1], m_worldBeforeHudTextures[1],
                 m_hudExtractionTexture);
             hudQuadPrepared = extracted && separateHud && xr.PrepareHudTexture(
-                m_hudExtractionTexture, renderedTicket.pairSerial);
+                m_hudExtractionTexture, renderedTicket.pairSerial,
+                capturedPairViews, renderedTicket.steamPoseStamp.displayTime);
             hudSeparated = extracted && (bakeHud || hudQuadPrepared);
         }
 
         ID3D11Texture2D* bakedHud = hudSeparated && bakeHud
             ? m_hudExtractionTexture : nullptr;
-        const bool vehicleWorldSnapshot = worldPairMatches &&
+        // Steam must keep the complete native HUD if extraction/placement fails,
+        // including in vehicles. Preserve the existing non-Steam vehicle policy.
+        const bool vehicleWorldSnapshot = worldPairValidated && !steamCompositorPump &&
             camera::IsVehicleCameraActive();
         ID3D11Texture2D* leftProjection = (hudSeparated || vehicleWorldSnapshot)
             ? m_worldBeforeHudTextures[leftSource] : m_eyeTextures[leftSource];
@@ -3442,6 +3682,11 @@ void FrameLoop::OnPresent(ID3D11Device* device, ID3D11DeviceContext* context, ID
             m_steamSubmittedReticleSerial = reticlePrepared
                 ? renderedTicket.pairSerial : 0;
             m_steamTheaterActive = false;
+            m_steamPublishedPair = steamCapturedPair;
+            m_steamPublishedPair.publication = ++m_steamPublicationSerial;
+            m_steamPublishedPair.publishedQpc = SteamDiagnosticQpc();
+            m_steamPublishedPair.ticketViews[0] = steamCapturedPair.ticketViews[leftSource];
+            m_steamPublishedPair.ticketViews[1] = steamCapturedPair.ticketViews[rightSource];
         } else if (steamCompositorPump) {
             xr.RequestRecovery("partial SteamVR stereo upload", XR_ERROR_RUNTIME_FAILURE);
         }

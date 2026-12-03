@@ -1,0 +1,3 @@
+# Offline inspection/deployment and regression-test helpers.
+pefile
+capstone>=5

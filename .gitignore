@@ -21,3 +21,11 @@ CMakeCache.txt
 x64/
 Debug/
 Release/
+__pycache__/
+*.py[cod]
+.venv/
+build-*/
+build_output.txt
+capturas/
+*.rar
+vr-backup-*/

@@ -1,5 +1,6 @@
 #include <Windows.h>
 #include <dxgi.h>
+#include "display/DxgiFactoryCompatibility.hpp"
 
 #include <cwchar>
 
@@ -162,7 +163,13 @@ void EnsureModLoaded() {
 extern "C" HRESULT WINAPI Proxy_CreateDXGIFactory(REFIID riid, void** factory) {
     EnsureModLoaded();
     using Function = HRESULT(WINAPI*)(REFIID, void**);
-    const HRESULT result = reinterpret_cast<Function>(g_real_CreateDXGIFactory)(riid, factory);
+    const HRESULT result = bl1gotyvr::display::CreateSharedResourceCompatibleFactory(
+        reinterpret_cast<Function>(g_real_CreateDXGIFactory1), riid, factory);
+    if (SUCCEEDED(result)) {
+        static LONG loggedPromotion = 0;
+        if (InterlockedCompareExchange(&loggedPromotion, 1, 0) == 0)
+            ProxyLog(L"DXGI 1.1 factory creation active for legacy callers; shared-resource synchronization supported");
+    }
     if (SUCCEEDED(result) && factory) NotifyModOfFactory(*factory);
     return result;
 }

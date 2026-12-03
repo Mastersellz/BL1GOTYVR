@@ -3,6 +3,8 @@
 #include "XInputBridge.hpp"
 #include "AimHook.hpp"
 #include "WeaponAimSystem.hpp"
+#include "PhysicalHandInteractions.hpp"
+#include "GrenadeHandPose.hpp"
 #include "../core/VRMod.hpp"
 #include "../camera/CameraHook.hpp"
 #include "../config/Config.hpp"
@@ -272,6 +274,8 @@ void InputHook::ReleaseKey(int vk) {
 }
 
 void InputHook::ReleaseAllInput() {
+    m_reloadReadiness={}; // RELOAD_READINESS_RELEASE
+    WeaponAimSystem::Instance().SetManualReloadReadiness({}); // RELOAD_READINESS_RELEASE
     WeaponAimSystem::Instance().SetFireActive(false);
     WeaponAimSystem::Instance().SetVehicleSecondaryFireActive(false);
     XInputBridge::Instance().ReleaseVrState();
@@ -342,6 +346,8 @@ void InputHook::ReleaseAllInput() {
     QueryPerformanceCounter(&m_lastFrameTime);
     ResetPhysicalMelee();
     ResetManualReload();
+    m_grenadeGesture.Reset();
+    CancelManualGrenade();
     if (m_outputLive) {
         Log("[Input] Output neutralized (focus, tracking, or action sync unavailable)");
         m_outputLive = false;
@@ -501,23 +507,8 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     if (seq.weapon != identity.weapon) {
         ResetManualReload();
         seq.weapon = identity.weapon;
-        seq.xWasDown = xDown; // A held X must not start a reload on the new weapon.
         seq.gripWasDown = actionDown;
     }
-    // Releasing the magazine is a hold gesture: X must stay down long enough
-    // before the magazine leaves the weapon, leaving quick taps free for the
-    // game instead of swallowing them.
-    constexpr uint64_t kMagReleaseHoldMs = 350;
-    const bool pressed = xDown && !seq.xWasDown;
-    seq.xWasDown = xDown;
-    if (xDown) {
-        if (seq.xHoldSinceMs == 0) seq.xHoldSinceMs = nowMs;
-    } else {
-        seq.xHoldSinceMs = 0;
-        seq.magReleaseArmed = false;
-    }
-    const bool holdSatisfied = xDown && seq.xHoldSinceMs != 0 &&
-        nowMs - seq.xHoldSinceMs >= kMagReleaseHoldMs;
     const bool actionWasDown = seq.gripWasDown;
     const bool gripPressed = actionDown && !seq.gripWasDown;
     if (gripPressed) {
@@ -528,49 +519,12 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     }
     const bool actionReleased = !actionDown && actionWasDown;
     seq.gripWasDown = actionDown;
+    seq.gripCaptured = seq.phase == ShotgunReloadSequencer::Phase::MagOut ||
+        seq.phase == ShotgunReloadSequencer::Phase::NewMag;
     auto& xrInput = XRInput::Instance();
-    if (pressed) {
-        if (usableTargeted) {
-            // A usable is under the crosshair: let X do its contextual use.
-            seq.forwardCurrentPress = true;
-        } else if (seq.phase != ShotgunReloadSequencer::Phase::Idle) {
-            // Second press during an active sequence: cancel back to Idle.
-            // Only a fresh edge cancels, so holding X through the release does
-            // not abort it. The vanilla reload stays fully suppressed.
-            seq.phase = ShotgunReloadSequencer::Phase::Idle;
-            seq.cooldownUntilMs = nowMs + 300;
-            seq.wellLatched = false;
-            seq.pouchLatched = false;
-            seq.wellAnchorValid = false;
-            seq.forwardCurrentPress = false;
-            seq.magReleaseArmed = false;
-            PublishMagHold(0);
-            xrInput.SendHaptic(0, 0.3f, 40.0f);
-            Log("[ManualReload] Sequence cancelled");
-        } else {
-            // Start counting the hold; the magazine leaves once it completes.
-            seq.magReleaseArmed = true;
-        }
-    }
-    if (!usableTargeted && seq.magReleaseArmed && holdSatisfied &&
-        seq.phase == ShotgunReloadSequencer::Phase::Idle &&
-        nowMs >= seq.cooldownUntilMs) {
-        seq.phase = ShotgunReloadSequencer::Phase::MagReleased;
-        seq.enteredPhaseMs = nowMs;
-        seq.magReleaseArmed = false;
-        seq.wellLatched = false;
-        seq.pouchLatched = false;
-        seq.forwardCurrentPress = false;
-        xrInput.SendHaptic(1, 0.6f, 70.0f);
-        if (WeaponAimSystem::Instance().IsEquippedWeaponRevolver()) {
-            PublishMagHold(3);
-            Log("[ManualReload] Cylinder released to the side — grab it "
-                "with the left hand");
-        } else {
-            Log("[ManualReload] Mag released — pull it out with the left hand");
-        }
-    }
-    const bool forward = xDown && (seq.forwardCurrentPress || usableTargeted);
+    // X is contextual USE only. It neither releases nor cancels a magazine.
+    (void)usableTargeted;
+    const bool forward = xDown;
 
     // Left-hand vertical speed for the hammer flick gesture.
     float speedUp = 0.0f;
@@ -588,7 +542,7 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     // Revolver extras while idle: spin the cylinder with the squeeze held
     // near it, or cock the hammer with an upward flick near it.
     const bool revolverTricks = config::Get().manual_reload_shotgun &&
-        WeaponAimSystem::Instance().IsEquippedWeaponRevolver();
+        WeaponAimSystem::Instance().IsEquippedWeaponRevolver() && !m_grenadeGesture.Holding();
     bool spinningThisFrame = false;
     if (revolverTricks && seq.phase == ShotgunReloadSequencer::Phase::Idle &&
         controllers[0].valid) {
@@ -637,17 +591,10 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
         seq.phase == ShotgunReloadSequencer::Phase::Idle) PublishMagHold(0, true);
     seq.spinWasActive = spinningThisFrame;
 
-    if (seq.phase == ShotgunReloadSequencer::Phase::Idle) {
-        seq.gripCaptured = false;
-        PublishReloadHighlight(false);
-        return forward;
-    }
-
     const ControllerState& offHand = controllers[0];
     const ControllerState& weaponHand = controllers[1];
     if (!offHand.aimValid || !weaponHand.aimValid ||
         !m_motionControlsEnabled.load(std::memory_order_acquire)) {
-        seq.gripCaptured = false;
         PublishReloadHighlight(false);
         return forward;
     }
@@ -713,13 +660,10 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     RotateMeleeVector(headRotation, kLocalUp, headUpVec);
     // Ammo pouch at the natural left hip, calibrated from the in-game Grip
     // log: ~0.65m below the head, ~0.32m to the left, at the body plane.
-    float pouch[3] = {
-        headPosition[0] + headForwardVec[0] * 0.02f -
-            headUpVec[0] * 0.65f - headRight[0] * 0.32f,
-        headPosition[1] + headForwardVec[1] * 0.02f -
-            headUpVec[1] * 0.65f - headRight[1] * 0.32f,
-        headPosition[2] + headForwardVec[2] * 0.02f -
-            headUpVec[2] * 0.65f - headRight[2] * 0.32f};
+    const auto ammoPouch = HipPouch({headPosition[0], headPosition[1], headPosition[2]},
+        {headForwardVec[0], headForwardVec[1], headForwardVec[2]},
+        {headUpVec[0], headUpVec[1], headUpVec[2]}, {headRight[0], headRight[1], headRight[2]}, false);
+    float pouch[3] = {ammoPouch.x, ammoPouch.y, ammoPouch.z};
     auto distance3 = [](const float a[3], const float b[3]) {
         const float dx = a[0] - b[0];
         const float dy = a[1] - b[1];
@@ -730,14 +674,15 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     const float dPouch = distance3(offHand.aimPosition, pouch);
     if (!std::isfinite(dWell) || !std::isfinite(dPouch)) return forward;
     constexpr float kWellGlow = 0.30f;
-    constexpr float kWellExtract = 0.26f;
     constexpr float kPouchGlow = 0.45f;
     constexpr float kPouchExtract = 0.42f;
 
     bool highlight = false;
     float highlightPos[3] = {};
     float highlightRadius = 0.0f;
-    bool gripCaptured = false;
+    // A carried object owns the off hand even far from its acquisition zone.
+    bool gripCaptured = seq.phase == ShotgunReloadSequencer::Phase::MagOut ||
+        seq.phase == ShotgunReloadSequencer::Phase::NewMag;
     const ShotgunReloadSequencer::Phase phaseBefore = seq.phase;
     if (gripPressed) {
         const float toWell[3] = {
@@ -775,8 +720,11 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
     auto publishThrowFromHand = [&](const float velocityXr[3]) {
         float magWorld[3] = {};
         if (!GetWeaponClipWorldPosition(magWorld)) {
+            // LAUNCHER_NATIVE_THROW_FAILURE_BEGIN
+            if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher()) return false;
+            // LAUNCHER_NATIVE_THROW_FAILURE_END
             PublishMagHold(0);
-            return;
+            return false;
         }
         const int32_t* cameraRotation = camera::GetCameraRotation();
         const float yaw = cameraRotation
@@ -792,9 +740,28 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
         const float scale = 100.0f * config::Get().positional_scale;
         const float velocityWorld[3] = {
             velocityX * scale, velocityY * scale, velocityUe[2] * scale};
+        // LAUNCHER_NATIVE_THROW_PUBLISH_BEGIN
+        if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher())
+            return TryPublishLauncherThrow(magWorld,velocityWorld);
+        // LAUNCHER_NATIVE_THROW_PUBLISH_END
         PublishMagThrow(magWorld, velocityWorld);
+        return true;
     };
-    auto seatMag = [&]() {
+    auto seatMag = [&](bool freshMagazine) {
+        // LAUNCHER_NATIVE_SEAT_RECEIPT_BEGIN
+        if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !TrySeatLauncherMagazine()) {
+            xrInput.SendHaptic(0,0.25f,40.0f);
+            Log("[ManualReload] Launcher pair seating not acknowledged; phase/mag/ammo retained, vanilla forbidden");
+            return;
+        }
+        // LAUNCHER_NATIVE_SEAT_RECEIPT_END
+        // Do not commit a failed physical insertion or ask vanilla to finish it.
+        // Retain the fresh magazine/phase so another LT release can retry.
+        if (freshMagazine && !WeaponAimSystem::Instance().RefillEquippedWeaponClip()) {
+            xrInput.SendHaptic(0, 0.25f, 40.0f);
+            Log("[ManualReload] Direct manual refill failed; magazine retained for retry; vanilla forbidden");
+            return;
+        }
         seq.phase = ShotgunReloadSequencer::Phase::Idle;
         seq.cooldownUntilMs = nowMs + 500;
         seq.enteredPhaseMs = nowMs;
@@ -802,45 +769,94 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
         PublishMagHold(0);
         xrInput.SendHaptic(0, 1.0f, 100.0f);
         xrInput.SendHaptic(1, 0.5f, 60.0f);
-        if (WeaponAimSystem::Instance().RefillEquippedWeaponClip()) {
-            Log("[ManualReload] Mag inserted -> clip refilled (no animation)");
-        } else {
-            seq.keyboardReloadPulseUntilMs = nowMs + 140;
-            Log("[ManualReload] Mag inserted -> direct refill failed, "
-                "classic reload pulse");
+        if (!freshMagazine) {
+            // Returning the extracted magazine only restores its seated pose.
+            // Leave clip/reserve ammo untouched and never request vanilla reload.
+            Log("[ManualReload] Same mag reinserted -> ammunition unchanged");
+            return;
         }
+        Log("[ManualReload] Mag inserted -> clip refilled (no animation)");
     };
     switch (seq.phase) {
-    case ShotgunReloadSequencer::Phase::MagReleased:
+    case ShotgunReloadSequencer::Phase::Idle: {
+        // Use the actual clip bone and the frozen render tracking frame for
+        // seated acquisition. Do NOT claim a broad receiver/foregrip fallback.
+        player::TrackingSpaceFrame frame;
+        player::Vec3 stageCenter;
+        float nativePosition[3] = {}, nativeForward[3] = {}, nativeUp[3] = {};
+        const bool trackingReady = wellFromBone &&
+            player::ArmIKSystem::Instance().GetRenderTrackingFrame(frame);
+        const bool drivenReady = trackingReady && GetDrivenWeaponFrame(nativePosition, nativeForward, nativeUp);
+        const bool nativeContact = drivenReady &&
+            player::TrackingWorldToStage(frame,
+                player::Vec3{clipWorld[0], clipWorld[1], clipWorld[2]} -
+                    player::Vec3{nativeUp[0], nativeUp[1], nativeUp[2]} * (0.08f * frame.scale), stageCenter);
+        const float center[3] = {stageCenter.x, stageCenter.y, stageCenter.z};
+        const float distance = nativeContact ? distance3(offHand.aimPosition, center) : 1000.0f;
+        const bool bodyHeld = (m_weaponGrabLatched && actionWasDown) || m_grenadeGesture.Holding();
+        const bool cooldown = nowMs < seq.cooldownUntilMs;
+        gripCaptured = SeatedMagazineContact(nativeContact, distance, bodyHeld, cooldown);
+        // RELOAD_CONTACT_TRACE_BEGIN: the actual acquisition predicate, not dWell.
+        // LT edges only; observations do not alter the center, radius or owner.
+        if (gripPressed) {
+            uintptr_t mesh=0; int32_t bone=-1,count=0;
+            WeaponAimSystem::Instance().GetMagazineBoneBinding(mesh,bone,count);
+            Log("[ReloadContact] now=%llu weapon=%p mesh=%p component=%p palette=%p bone=%d/%d wellBone=%d tracking=%d driven=%d converted=%d distance=%.6g radius=0.075 bodyHeld=%d cooldown=%d captured=%d aim=(%.6g,%.6g,%.6g) center=(%.6g,%.6g,%.6g) clipWorld=(%.6g,%.6g,%.6g) frameAnchor=(%.6g,%.6g,%.6g) frameReference=(%.6g,%.6g,%.6g) referenceQ=(%.6g,%.6g,%.6g,%.6g) yaw=%.6g scale=%.6g; frame age unknown, NOT pixels",
+                nowMs,reinterpret_cast<void*>(identity.weapon),reinterpret_cast<void*>(mesh),
+                reinterpret_cast<void*>(m_reloadReadiness.key.component),reinterpret_cast<void*>(m_reloadReadiness.key.poseData),bone,count,
+                wellFromBone,trackingReady,drivenReady,nativeContact,distance,bodyHeld,cooldown,gripCaptured,
+                offHand.aimPosition[0],offHand.aimPosition[1],offHand.aimPosition[2],center[0],center[1],center[2],
+                clipWorld[0],clipWorld[1],clipWorld[2],frame.anchor.x,frame.anchor.y,frame.anchor.z,
+                frame.referencePosition.x,frame.referencePosition.y,frame.referencePosition.z,
+                frame.referenceRotation.x,frame.referenceRotation.y,frame.referenceRotation.z,frame.referenceRotation.w,frame.yaw,frame.scale);
+        }
+        // RELOAD_CONTACT_TRACE_END
+        if (SeatedMagazineHover(nativeContact, distance, bodyHeld, cooldown)) {
+            highlight = true;
+            highlightRadius = 0.045f;
+            memcpy(highlightPos, center, sizeof(highlightPos));
+        }
+        if (gripPressed && gripCaptured) {
+            // LAUNCHER_NATIVE_ACQUIRE_BEGIN
+            if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !PublishMagHold(1)) {
+                gripCaptured=false;
+                break;
+            }
+            // LAUNCHER_NATIVE_ACQUIRE_END
+            seq.phase = ShotgunReloadSequencer::Phase::MagOut;
+            seq.enteredPhaseMs = nowMs;
+            memcpy(seq.wellAnchor, well, sizeof(seq.wellAnchor));
+            seq.wellAnchorValid = true;
+            // LAUNCHER_NATIVE_ACQUIRE_LEGACY_BEGIN
+            if (!WeaponAimSystem::Instance().IsEquippedWeaponLauncher())
+            // LAUNCHER_NATIVE_ACQUIRE_LEGACY_END
+            PublishMagHold(1);
+            xrInput.SendHaptic(0, 0.9f, 90.0f);
+            Log("[ManualReload] Seated magazine grabbed directly; no release button");
+        }
+        break;
+    }
+    case ShotgunReloadSequencer::Phase::MagOut:
         if (dWell <= kWellGlow) {
             highlight = true;
             highlightRadius = 0.11f;
             memcpy(highlightPos, well, sizeof(highlightPos));
-            gripCaptured = true;
-            if (CanAcquireMagazine(gripPressed, dWell, kWellExtract)) {
-                seq.phase = ShotgunReloadSequencer::Phase::MagOut;
-                seq.enteredPhaseMs = nowMs;
-                memcpy(seq.wellAnchor, well, sizeof(seq.wellAnchor));
-                seq.wellAnchorValid = true;
-                PublishMagHold(1);
-                xrInput.SendHaptic(0, 0.9f, 90.0f);
-                Log("[ManualReload] Spent mag grabbed — carry it; release LT "
-                    "to drop, then get a fresh mag from the left-hip pouch");
-            }
-        }
-        break;
-    case ShotgunReloadSequencer::Phase::MagOut:
-        if (dPouch <= kPouchGlow) {
+        } else if (dPouch <= kPouchGlow) {
             highlight = true;
             highlightRadius = 0.15f;
             memcpy(highlightPos, pouch, sizeof(highlightPos));
             gripCaptured = true;
         }
         if (actionReleased) {
-            // The carried mag is the spent one: releasing never inserts it,
-            // it always gets dropped; the fresh mag comes from the pouch.
+            if (ResolveMagazineRelease(actionReleased, dWell, false) == MagazineReleaseAction::SeatSame) {
+                seatMag(false);
+                break;
+            }
             const float velocityXr[3] = {-0.4f, -1.3f, 0.5f};
-            publishThrowFromHand(velocityXr);
+            const bool thrown=publishThrowFromHand(velocityXr);
+            // LAUNCHER_NATIVE_DROP_RECEIPT_BEGIN
+            if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !thrown) break;
+            // LAUNCHER_NATIVE_DROP_RECEIPT_END
             seq.phase = ShotgunReloadSequencer::Phase::NeedMag;
             seq.enteredPhaseMs = nowMs;
             xrInput.SendHaptic(0, 0.5f, 70.0f);
@@ -853,10 +869,20 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
             highlight = true;
             highlightRadius = 0.15f;
             memcpy(highlightPos, pouch, sizeof(highlightPos));
-            gripCaptured = true;
-            if (CanAcquireMagazine(gripPressed, dPouch, kPouchExtract)) {
+            const bool bodyHeld = (m_weaponGrabLatched && actionWasDown) || m_grenadeGesture.Holding();
+            gripCaptured = !bodyHeld && dPouch <= kPouchExtract;
+            if (!bodyHeld && CanAcquireMagazine(gripPressed, dPouch, kPouchExtract)) {
+                // LAUNCHER_NATIVE_POUCH_BEGIN
+                if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !PublishMagHold(1)) {
+                    gripCaptured=false;
+                    break;
+                }
+                // LAUNCHER_NATIVE_POUCH_END
                 seq.phase = ShotgunReloadSequencer::Phase::NewMag;
                 seq.enteredPhaseMs = nowMs;
+                // LAUNCHER_NATIVE_POUCH_LEGACY_BEGIN
+                if (!WeaponAimSystem::Instance().IsEquippedWeaponLauncher())
+                // LAUNCHER_NATIVE_POUCH_LEGACY_END
                 PublishMagHold(1);
                 xrInput.SendHaptic(0, 0.9f, 90.0f);
                 Log("[ManualReload] Fresh mag in hand — release at the weapon "
@@ -871,11 +897,14 @@ bool InputHook::UpdateShotgunReloadSequence(const ControllerState controllers[2]
             memcpy(highlightPos, well, sizeof(highlightPos));
         }
         if (actionReleased) {
-            if (dWell <= 0.35f) {
-                seatMag();
+            if (ResolveMagazineRelease(actionReleased, dWell, true) == MagazineReleaseAction::SeatFresh) {
+                seatMag(true);
             } else {
                 const float velocityXr[3] = {-0.4f, -1.3f, 0.5f};
-                publishThrowFromHand(velocityXr);
+                const bool thrown=publishThrowFromHand(velocityXr);
+                // LAUNCHER_NATIVE_NEW_DROP_RECEIPT_BEGIN
+                if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !thrown) break;
+                // LAUNCHER_NATIVE_NEW_DROP_RECEIPT_END
                 seq.phase = ShotgunReloadSequencer::Phase::NeedMag;
                 seq.enteredPhaseMs = nowMs;
                 xrInput.SendHaptic(0, 0.5f, 70.0f);
@@ -960,6 +989,114 @@ void InputHook::PublishReloadHighlight(bool active, const float stage[3], float 
     ReleaseSRWLockExclusive(&m_reloadHighlightLock);
 }
 
+bool InputHook::UpdateManualGrenade(const ControllerState& left, uint64_t now,
+                                    bool eligible, bool offhandBlocked) {
+    const bool wasHolding = m_grenadeGesture.Holding();
+    const bool pressed = m_leftTriggerDown && !m_leftTriggerWasDown;
+    const auto identity = WeaponAimSystem::Instance().GetPlayerIdentity();
+    float head[3] = {}, rotation[4] = {};
+    XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    player::TrackingSpaceFrame frame;
+    float handPosition[3] = {}, handForward[3] = {}, handUp[3] = {};
+    bool grenadePositionAdjusted = false;
+    const bool poseValid = eligible && left.valid && left.aimValid && identity.pawnValid &&
+        xr::OpenXRContext::Instance().GetPoseSnapshot(head, rotation, views) &&
+        player::ArmIKSystem::Instance().GetRenderGrenadePositionFrame(frame, handPosition, handForward, handUp, grenadePositionAdjusted);
+    if (!poseValid) {
+        if (pressed && config::Get().manual_grenades)
+            Log("[Grenades] Pickup gate: eligible=%d leftValid=%d leftAim=%d pawnValid=%d renderPoseReady=0; no grab/model requested",
+                eligible, left.valid, left.aimValid, identity.pawnValid);
+        m_grenadeGesture.Reset(m_leftTriggerDown);
+        CancelManualGrenade();
+        return wasHolding;
+    }
+    float right[3] = {}, forward[3] = {}, up[3] = {};
+    const float xrRight[3] = {1, 0, 0}, xrForward[3] = {0, 0, -1}, xrUp[3] = {0, 1, 0};
+    RotateMeleeVector(rotation, xrRight, right);
+    RotateMeleeVector(rotation, xrForward, forward);
+    RotateMeleeVector(rotation, xrUp, up);
+    const auto pouch = HipPouch({head[0], head[1], head[2]}, {forward[0], forward[1], forward[2]},
+        {up[0], up[1], up[2]}, {right[0], right[1], right[2]}, true);
+    const auto ack = ManualGrenadeAcknowledgment(m_grenadeToken);
+    const bool available = ManualGrenadeBackendReady(identity.controller, identity.pawn, identity.weapon);
+    const bool identityChanged = wasHolding && (m_grenadeCommand.controller != identity.controller ||
+        m_grenadeCommand.pawn != identity.pawn || m_grenadeCommand.weapon != identity.weapon);
+    const bool bodyContact = !wasHolding && m_leftTriggerDown &&
+        m_weaponGrabArmed.load(std::memory_order_acquire);
+    const auto reach = MeasureGrenadePouchReach({left.aimPosition[0], left.aimPosition[1], left.aimPosition[2]},
+        pouch, {right[0], right[1], right[2]});
+    if (pressed) {
+        const auto backend = ReadManualGrenadeBackendStatus();
+        const uint64_t age = backend.updatedMs && now >= backend.updatedMs ? now - backend.updatedMs : UINT64_MAX;
+        Log("[Grenades] Pickup gate: dAim=%.3f dGrip=%.3f bodyRight=%.3f reachValid=%d ready=%d offhandBlocked=%d bodyContact=%d identityChanged=%d ack=%u "
+            "backendReady=%d backendAgeMs=%llu match(controller/pawn/weapon)=%d/%d/%d",
+            reach.distance, (player::Vec3{left.position[0], left.position[1], left.position[2]} - pouch).length(),
+            reach.bodyRight, reach.valid, available, offhandBlocked, bodyContact, identityChanged, static_cast<unsigned>(ack),
+            backend.ready, age, backend.controller == identity.controller, backend.pawn == identity.pawn, backend.weapon == identity.weapon);
+    }
+    const auto result = m_grenadeGesture.Update(now,
+        {left.position[0], left.position[1], left.position[2]}, pouch, m_leftTriggerDown, true, available,
+        offhandBlocked || bodyContact || identityChanged || (wasHolding && (!available || ack == GrenadeAck::Rejected)), &reach);
+    if (m_grenadeGesture.Hovering()) {
+        const float position[3] = {pouch.x, pouch.y, pouch.z};
+        PublishReloadHighlight(true, position, 0.08f);
+    }
+    if (result.event == GrenadeGestureEvent::Cancel) {
+        Log("[Grenades] Gesture cancelled: token=%llu dAim=%.3f ready=%d ack=%u blocked=%d reason=%u measuredSpeed=%.3fm/s; no throw requested",
+            m_grenadeToken, reach.distance, available, static_cast<unsigned>(ack), offhandBlocked || bodyContact || identityChanged,
+            static_cast<unsigned>(result.reason), result.velocity.length());
+        CancelManualGrenade();
+        XRInput::Instance().SendHaptic(0, .2f, 35.f);
+        return wasHolding;
+    }
+    if (result.event == GrenadeGestureEvent::Grab) {
+        m_grenadeToken = BeginManualGrenade();
+        m_grenadeCommand = {};
+        m_grenadeCommand.token = m_grenadeToken;
+        m_grenadeCommand.controller = identity.controller;
+        m_grenadeCommand.pawn = identity.pawn;
+        m_grenadeCommand.weapon = identity.weapon;
+        XRInput::Instance().SendHaptic(0, .6f, 50.f);
+        Log("[Grenades] Left-hand pickup requested from right hip, token=%llu", m_grenadeToken);
+    }
+    if (m_grenadeGesture.Holding() || result.event == GrenadeGestureEvent::Release) {
+        player::Vec3 world, velocity;
+        if (!BuildGrenadeHandPose({handPosition[0], handPosition[1], handPosition[2]},
+                {handForward[0], handForward[1], handForward[2]}, {handUp[0], handUp[1], handUp[2]},
+                frame.scale, world, m_grenadeCommand.rotation) ||
+            !player::TrackingStageVectorToWorld(frame, result.velocity, velocity)) {
+            m_grenadeGesture.Reset(m_leftTriggerDown);
+            CancelManualGrenade();
+            return true;
+        }
+        m_grenadeCommand.position[0] = world.x;
+        m_grenadeCommand.position[1] = world.y;
+        m_grenadeCommand.position[2] = world.z;
+        m_grenadeCommand.velocity[0] = velocity.x;
+        m_grenadeCommand.velocity[1] = velocity.y;
+        m_grenadeCommand.velocity[2] = velocity.z;
+        if (result.event == GrenadeGestureEvent::Grab)
+            Log("[Grenades] Position-only correction: token=%llu adjusted=%d center=(%.2f,%.2f,%.2f) forward=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f); visible baseline rotation/fingers unchanged",
+                m_grenadeToken, grenadePositionAdjusted, world.x, world.y, world.z, handForward[0], handForward[1], handForward[2],
+                handUp[0], handUp[1], handUp[2]);
+        if (result.event == GrenadeGestureEvent::Release) {
+            // No projectile request until the game thread confirmed the held preview.
+            if (ack != GrenadeAck::PreviewReady) {
+                Log("[Grenades] Release rejected: token=%llu preview not acknowledged (ack=%u)", m_grenadeToken, static_cast<unsigned>(ack));
+                CancelManualGrenade();
+                return true;
+            }
+            m_grenadeCommand.mode = static_cast<uint32_t>(GrenadeCommandMode::Throw);
+            Log("[Grenades] Physical left-hand release: token=%llu velocity=(%.1f,%.1f,%.1f)",
+                m_grenadeToken, velocity.x, velocity.y, velocity.z);
+        } else {
+            m_grenadeCommand.mode = static_cast<uint32_t>(GrenadeCommandMode::Held);
+        }
+        PublishManualGrenade(m_grenadeCommand);
+    }
+    return wasHolding || m_grenadeGesture.Holding();
+}
+
 bool InputHook::GetReloadHighlight(float worldOut[3], float* radiusMeters) const {
     if (!worldOut) return false;
     AcquireSRWLockShared(&m_reloadHighlightLock);
@@ -972,7 +1109,7 @@ bool InputHook::GetReloadHighlight(float worldOut[3], float* radiusMeters) const
     return active;
 }
 
-bool InputHook::ReadMagazinePose(MagazinePoseView& view, bool readBone) const {
+bool InputHook::ReadMagazinePose(MagazinePoseView& view, bool readBone, bool nativeLauncher) const {
     uint64_t updatedMs = 0;
     bool active = false;
     AcquireSRWLockShared(&m_weaponPoseWriteLock);
@@ -981,6 +1118,7 @@ bool InputHook::ReadMagazinePose(MagazinePoseView& view, bool readBone) const {
     view.matrixOffset = m_renderWeaponMatrixOffset;
     view.key.mesh = m_renderWeaponMesh;
     updatedMs = m_renderWeaponStampUpdatedMs;
+    view.poseUpdatedMs = updatedMs;
     // A native IK attachment is still a valid weapon pose even when canonical
     // matrix stamping is intentionally disabled. Never use the stamp flag as
     // the magazine-reader enable flag.
@@ -1008,11 +1146,125 @@ bool InputHook::ReadMagazinePose(MagazinePoseView& view, bool readBone) const {
         poses.count != view.key.count || poses.capacity < poses.count) return false;
     view.key.poseData = poses.data;
     if (!view.key.Valid()) return false;
+    // LAUNCHER_NATIVE_POSE_READ_BEGIN
+    view.launcher=WeaponAimSystem::Instance().IsEquippedWeaponLauncher();
+    // readBone=false is the existing owned-sequence identity probe. A native
+    // animation tick may reset the pair before repaint without releasing the
+    // physical grab. Only acquisition/contact reads need a visual receipt;
+    // carry/seat/refill still require their own fresh paired write/readback.
+    if (view.launcher && !nativeLauncher && readBone)
+        return m_launcherMagazine.ReadContactPose(LauncherContext(view),view.boneMatrix,view.launcherCapture);
+    // LAUNCHER_NATIVE_POSE_READ_END
     if (readBone && (!ReadProcessMemory(GetCurrentProcess(),
             reinterpret_cast<const void*>(poses.data + static_cast<uint64_t>(view.key.bone)*0x40ull),
             view.boneMatrix, sizeof(view.boneMatrix), &bytes) || bytes != sizeof(view.boneMatrix)))
         return false;
+    if (readBone && WeaponAimSystem::Instance().IsEquippedWeaponLauncher() && !UsableMagazineMatrix(view.boneMatrix)) {
+        static std::atomic<uint64_t> nextInvalidLauncherPoseLog{0};
+        if (now >= nextInvalidLauncherPoseLog.load(std::memory_order_relaxed)) {
+            nextInvalidLauncherPoseLog.store(now + 2000, std::memory_order_relaxed);
+            Log("[ManualReload] Launcher visual pose rejected: bone=%d count=%d guardReady=%d; zero-scale/invalid matrix is not a visible carried piece",
+                view.key.bone, view.key.count, WeaponAimSystem::Instance().IsLauncherReloadGuardReady());
+            // RELOAD_REJECTED_MATRIX_TRACE_BEGIN
+            // Same bounded rejection observation, not another read or a repair.
+            // Preserve all values: zero scale cannot be inferred from the old message.
+            Log("[ReloadRejectedMatrix] now=%llu poseStampMs=%llu weapon=%p component=%p mesh=%p palette=%p bone=%d/%d matrix=(%.9g,%.9g,%.9g,%.9g;%.9g,%.9g,%.9g,%.9g;%.9g,%.9g,%.9g,%.9g;%.9g,%.9g,%.9g,%.9g); read-only rejection sample, NOT pixels or synchronized hand contact",
+                now, updatedMs, reinterpret_cast<void*>(view.key.weapon),
+                reinterpret_cast<void*>(view.key.component), reinterpret_cast<void*>(view.key.mesh),
+                reinterpret_cast<void*>(view.key.poseData), view.key.bone, view.key.count,
+                view.boneMatrix[0], view.boneMatrix[1], view.boneMatrix[2], view.boneMatrix[3],
+                view.boneMatrix[4], view.boneMatrix[5], view.boneMatrix[6], view.boneMatrix[7],
+                view.boneMatrix[8], view.boneMatrix[9], view.boneMatrix[10], view.boneMatrix[11],
+                view.boneMatrix[12], view.boneMatrix[13], view.boneMatrix[14], view.boneMatrix[15]);
+            // RELOAD_REJECTED_MATRIX_TRACE_END
+        }
+        return false;
+    }
     return true;
+}
+
+// LAUNCHER_NATIVE_HELPERS_BEGIN
+LauncherPoseContext InputHook::LauncherContext(const MagazinePoseView& view) const {
+    LauncherPoseContext context;
+    context.local=WeaponAimSystem::Instance().GetPlayerIdentity();
+    context.key=view.key;context.matrixOffset=view.matrixOffset;
+    context.poseMs=view.poseUpdatedMs;context.nowMs=GetTickCount64();
+    memcpy(context.componentMatrix,view.componentMatrix,sizeof(context.componentMatrix));
+    return context;
+}
+
+bool InputHook::RestoreLauncherNativeIdle() {
+    MagazinePoseView view;
+    if (!ReadMagazinePose(view,false,true) || !view.launcher) return false;
+    return m_launcherMagazine.RestoreNative(LauncherContext(view));
+}
+
+bool InputHook::TrySeatLauncherMagazine() {
+    MagazinePoseScope poseScope(m_magPoseLock);
+    MagHoldParams hold;
+    AcquireSRWLockShared(&m_magHoldLock);hold=m_magHold;ReleaseSRWLockShared(&m_magHoldLock);
+    if (hold.mode!=1 || !hold.launcherCapture.valid) return false;
+    MagazinePoseView view;
+    if (!ReadMagazinePose(view,false,true) || !view.launcher) return false;
+    auto context=LauncherContext(view);
+    if (!m_launcherMagazine.Paint(context,nullptr,&hold.launcherCapture,0)) return false;
+    context.nowMs=GetTickCount64();
+    return m_launcherMagazine.SeatedReceipt(context);
+}
+
+bool InputHook::TryPublishLauncherThrow(const float origin[3],const float velocity[3]) {
+    MagazinePoseScope poseScope(m_magPoseLock);
+    MagazinePoseView view;
+    if (!ReadMagazinePose(view) || !view.launcher || !view.launcherCapture.valid) return false;
+    float world[16];MultiplyMatrix(view.boneMatrix,view.componentMatrix,world);
+    for(float value:world) if(!std::isfinite(value)) return false;
+    AcquireSRWLockExclusive(&m_magHoldLock);
+    if (m_magHold.mode!=1 || !m_magHold.launcherCapture.valid ||
+            !(m_magHold.launcherCapture.identity==view.launcherCapture.identity)) {
+        ReleaseSRWLockExclusive(&m_magHoldLock);return false;
+    }
+    m_magHold.mode=2;m_magHold.throwStartMs=GetTickCount64();
+    memcpy(m_magHold.throwOrigin,origin,sizeof(m_magHold.throwOrigin));
+    memcpy(m_magHold.throwVelocity,velocity,sizeof(m_magHold.throwVelocity));
+    for(int row=0;row<3;++row) for(int column=0;column<3;++column)
+        m_magHold.launcherThrowRotation[row*3+column]=world[row*4+column];
+    m_magHold.launcherThrowRotationValid=true;
+    ReleaseSRWLockExclusive(&m_magHoldLock);
+    return true;
+}
+
+void InputHook::ApplyLauncherForCallback(void* component) {
+    uintptr_t tracked=0;
+    AcquireSRWLockShared(&m_weaponPoseWriteLock);tracked=m_renderWeaponComponent;
+    ReleaseSRWLockShared(&m_weaponPoseWriteLock);
+    if (component && tracked==reinterpret_cast<uintptr_t>(component)) ApplyMagBoneOverride();
+}
+// LAUNCHER_NATIVE_HELPERS_END
+void InputHook::RefreshManualReloadReadiness(bool eligible) {
+    if (!eligible) {
+        m_reloadReadiness={};
+        WeaponAimSystem::Instance().SetManualReloadReadiness({});
+        return;
+    }
+    const auto identity=WeaponAimSystem::Instance().GetPlayerIdentity();
+    const bool ownsSequence=identity.weaponValid && m_shotgunReload.weapon==identity.weapon &&
+        m_shotgunReload.phase!=ShotgunReloadSequencer::Phase::Idle;
+    MagazinePoseView view;
+    const bool readOk=ReadMagazinePose(view,!ownsSequence) && UsableReloadPieceMatrix(view.componentMatrix);
+    const bool boneUsable=!ownsSequence && readOk && UsableReloadPieceMatrix(view.boneMatrix);
+    // The render writer can publish while the memory is read. Sample time AFTER
+    // the observation, rather than rejecting a valid newer stamp against the
+    // input update's earlier time (which could reset an owned magazine).
+    const uint64_t sampledNow=GetTickCount64();
+    auto next=ObserveReloadPose(m_reloadReadiness,view.key,readOk,boneUsable,ownsSequence,view.poseUpdatedMs,sampledNow);
+    // Revalidate the observed component before publishing. No sampling in SDK
+    // or reload hooks: their guards consume this bounded, read-only input proof.
+    AcquireSRWLockShared(&m_weaponPoseWriteLock);
+    if (view.key.weapon!=m_renderWeaponIdentity || view.key.component!=m_renderWeaponComponent ||
+        view.key.mesh!=m_renderWeaponMesh || !m_weaponPoseActive.load(std::memory_order_acquire)) next={};
+    ReleaseSRWLockShared(&m_weaponPoseWriteLock);
+    m_reloadReadiness=next;
+    WeaponAimSystem::Instance().SetManualReloadReadiness(next);
 }
 
 bool InputHook::GetWeaponClipWorldPosition(float out[3]) const {
@@ -1152,7 +1404,51 @@ void InputHook::UpdateState(XrTime displayTime) {
     m_leftGripDown = ApplyHysteresis(left.grip, m_leftGripDown);
     m_rightGripDown = ApplyHysteresis(right.grip, m_rightGripDown);
     const bool vehicleMode = camera::IsVehicleCameraActive();
-    const bool magZoneCaptured = IsLeftGripCaptured();
+    const bool menuNavigationActive =
+        camera::IsGamePaused() ||
+        xr::FrameLoop::Instance().IsTheaterFallbackActive() ||
+        WeaponAimSystem::Instance().IsVehicleTerminalUiActive();
+    // RELOAD_READINESS_GATE_BEGIN: one readiness sample per eligible input update;
+    // a name-matched but unusable piece must not suppress normal reload.
+    RefreshManualReloadReadiness(cfg.manual_reload_shotgun && !vehicleMode && !menuNavigationActive &&
+        m_motionControlsEnabled.load(std::memory_order_acquire));
+    // RELOAD_READINESS_GATE_END
+    const bool manualShotgunReload = cfg.manual_reload_shotgun &&
+        WeaponAimSystem::Instance().IsPhysicalReloadReady();
+    bool forwardReloadX = left.buttonX;
+    // RELOAD_AVAILABILITY_TRACE_BEGIN
+    if (m_leftTriggerDown && !m_leftTriggerWasDown && cfg.manual_reload_shotgun) {
+        const uint64_t diagnosticNow=GetTickCount64();
+        Log("[ReloadAvailability] now=%llu weapon=%p component=%p mesh=%p palette=%p bone=%d/%d physicalReady=%d status=%s poseAgeMs=%llu; vanilla forbidden even when piece unavailable",
+            diagnosticNow,reinterpret_cast<void*>(m_reloadReadiness.key.weapon),reinterpret_cast<void*>(m_reloadReadiness.key.component),
+            reinterpret_cast<void*>(m_reloadReadiness.key.mesh),reinterpret_cast<void*>(m_reloadReadiness.key.poseData),
+            m_reloadReadiness.key.bone,m_reloadReadiness.key.count,manualShotgunReload,ReloadPoseStatusName(m_reloadReadiness.status),
+            m_reloadReadiness.poseMs && diagnosticNow>=m_reloadReadiness.poseMs ? diagnosticNow-m_reloadReadiness.poseMs : UINT64_MAX);
+    }
+    // RELOAD_AVAILABILITY_TRACE_END
+    if (cfg.manual_reload_shotgun) {
+        if (manualShotgunReload && !vehicleMode && !menuNavigationActive) {
+            forwardReloadX = UpdateShotgunReloadSequence(controllers, left.buttonX,
+                WeaponAimSystem::Instance().HasUsableTarget(), m_leftTriggerDown, m_leftGripDown, now);
+        } else {
+            ResetManualReload();
+        }
+        // X is USE, never a release/cancel gesture or a vanilla reload.
+        if (forwardReloadX && !m_prevUse) PressKey('E');
+        else if (!forwardReloadX && m_prevUse) ReleaseKey('E');
+        m_prevUse = forwardReloadX ? 1 : 0;
+        forwardReloadX = false;
+    } else {
+        ResetManualReload();
+    }
+    // Resolve the current hand/object owner BEFORE body-grip latching, melee
+    // and firing. A previous-frame magazine zone is too late on a fresh press.
+    const bool grenadeCaptured = UpdateManualGrenade(left, now,
+        cfg.manual_grenades && !vehicleMode && !menuNavigationActive &&
+            m_motionControlsEnabled.load(std::memory_order_acquire) &&
+            !WeaponAimSystem::Instance().IsPlayerInjured() && !IsBerserkPunchMode(),
+        IsLeftGripCaptured() || (m_weaponGrabLatched && m_leftTriggerWasDown));
+    const bool magZoneCaptured = IsLeftGripCaptured() || grenadeCaptured;
     const bool leftTriggerPressed = m_leftTriggerDown && !m_leftTriggerWasDown;
     const bool weaponGrabCancelled = m_weaponGrabCancelRequested.exchange(
         false, std::memory_order_acq_rel);
@@ -1208,24 +1504,8 @@ void InputHook::UpdateState(XrTime displayTime) {
     }
 
     const auto playerIdentity = WeaponAimSystem::Instance().GetPlayerIdentity();
-    // Auto-recenter 3s after entering gameplay (pawn+weapon live), so the
-    // player starts aligned without touching the recenter button.
-    {
-        static bool autoRecenterArmed = false;
-        static bool wasInGame = false;
-        static uint64_t autoRecenterAtMs = 0;
-        const bool inGame = playerIdentity.pawnValid && playerIdentity.weaponValid;
-        if (inGame && !wasInGame) {
-            autoRecenterArmed = true;
-            autoRecenterAtMs = now + 3000;
-        }
-        wasInGame = inGame;
-        if (autoRecenterArmed && now >= autoRecenterAtMs) {
-            autoRecenterArmed = false;
-            camera::RequestRecenter();
-            Log("[Input] Auto-recenter after gameplay entry");
-        }
-    }
+    // WORLD_CENTER_STABLE_GAMEPLAY: the viewport captures one upright tracked
+    // origin. Weapon availability must never arm a delayed/automatic recenter.
     const bool brickRigActive =
         player::ArmIKSystem::Instance().IsBrickRigActive();
     if (brickRigActive && playerIdentity.weaponValid && m_leftGripDown &&
@@ -1374,51 +1654,28 @@ void InputHook::UpdateState(XrTime displayTime) {
     else if (!right.buttonB && m_prevMenu) ReleaseKey(VK_ESCAPE);
     m_prevMenu = right.buttonB ? 1 : 0;
 
-    const bool menuNavigationActive =
-        xr::FrameLoop::Instance().IsTheaterFallbackActive() ||
-        WeaponAimSystem::Instance().IsVehicleTerminalUiActive();
     WORD menuDirection = 0;
     if (menuNavigationActive) {
         if (left.thumbstickY >= 0.55f) menuDirection = XINPUT_GAMEPAD_DPAD_UP;
         else if (left.thumbstickY <= -0.55f) menuDirection = XINPUT_GAMEPAD_DPAD_DOWN;
     }
 
-    const bool manualShotgunReload = cfg.manual_reload_shotgun &&
-        WeaponAimSystem::Instance().IsManualReloadWeapon();
-    bool forwardReloadX = left.buttonX;
-    if (manualShotgunReload) {
-        forwardReloadX = UpdateShotgunReloadSequence(controllers, left.buttonX,
-            WeaponAimSystem::Instance().HasUsableTarget(), m_leftTriggerDown, m_leftGripDown, now);
-        // Route the pickup/use forward as the keyboard USE key: the gamepad X
-        // bit is contextual (use OR reload) and leaks vanilla reloads.
-        if (forwardReloadX && !m_prevUse) PressKey('E');
-        else if (!forwardReloadX && m_prevUse) ReleaseKey('E');
-        m_prevUse = forwardReloadX ? 1 : 0;
-        forwardReloadX = false;
-    } else {
-        ResetManualReload();
-    }
     WeaponAimSystem::Instance().DumpWeaponPropertiesOnce();
     WeaponAimSystem::Instance().DumpWeaponBonesOnce();
     WeaponAimSystem::Instance().InstallReloadBlocker();
     WeaponAimSystem::Instance().TickWeaponPropertyWatch();
-    // Reload key: the sequencer pulses R when the fresh mag is seated;
-    // otherwise the keyboard fallback maps X -> R as before.
-    const bool reloadKeyDown = manualShotgunReload
-        ? now < m_shotgunReload.keyboardReloadPulseUntilMs
-        : (!m_xinputActive && left.buttonX);
-    if (reloadKeyDown && !m_prevReload) PressKey('R');
-    else if (!reloadKeyDown && m_prevReload) ReleaseKey('R');
-    m_prevReload = reloadKeyDown ? 1 : 0;
+    // Never synthesize R. A missing piece/refill failure must not turn a manual
+    // gesture into a vanilla request. Release a previously held key only.
+    if (m_prevReload) ReleaseKey('R');
+    m_prevReload = 0;
 
     WORD buttons = chordDirection | menuDirection;
     if (right.buttonA) buttons |= XINPUT_GAMEPAD_A;
-    // X stays usable for contextual use (loot pickups) at all times; the
-    // sequence only swallows presses that start/abort a manual reload.
+    // X stays usable for contextual use; manual weapons route it as E above.
     if (forwardReloadX) buttons |= XINPUT_GAMEPAD_X;
     if (yTapPulse) buttons |= XINPUT_GAMEPAD_Y;
     if (m_leftGripDown && !m_cylinderSpinning.load(std::memory_order_acquire)) buttons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
-    if (m_rightGripDown && !vehicleMode) buttons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    if (!cfg.manual_grenades && m_rightGripDown && !vehicleMode) buttons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
     if (left.thumbstickClick && !suppressStickClicks) buttons |= XINPUT_GAMEPAD_LEFT_THUMB;
     if (echoHeld) buttons |= XINPUT_GAMEPAD_BACK;
 
@@ -1495,7 +1752,7 @@ void InputHook::UpdateState(XrTime displayTime) {
         setKey('C', crouchPulse, m_prevCrouch);
         setKey('E', left.buttonX, m_prevUse);
         setKey('F', m_leftGripDown && !m_cylinderSpinning.load(std::memory_order_acquire), m_prevGrip);
-        setKey('G', m_rightGripDown && !vehicleMode, m_prevGrenade);
+        setKey('G', !cfg.manual_grenades && m_rightGripDown && !vehicleMode, m_prevGrenade);
         setKey(VK_LSHIFT, left.thumbstickClick && !suppressStickClicks, m_prevSprint);
         setKey('V', physicalMeleePulse, m_prevMelee);
         setKey(VK_TAB, echoHeld, m_prevEcho);
@@ -2701,11 +2958,18 @@ void InputHook::ApplyLeftHand(int eye) {
     (void)eye;
 }
 
-void InputHook::PublishMagHold(int32_t mode, bool forceRestore) {
+bool InputHook::PublishMagHold(int32_t mode, bool forceRestore) {
     // Restore the original capture-on-grab contract. Serialize it with native
     // callbacks instead of excluding those callbacks by thread/stamp ownership.
     MagazinePoseScope poseScope(m_magPoseLock);
     AcquireSRWLockExclusive(&m_magHoldLock);
+    // LAUNCHER_NATIVE_HOLD_START_BEGIN
+    const bool launcher=WeaponAimSystem::Instance().IsEquippedWeaponLauncher();
+    const auto previous=m_magHold;
+    bool capturedLauncher=false;
+    if (launcher && mode==1 && m_magHold.mode!=1) m_magHold.grabRotationValid=false;
+    if (launcher && mode!=2) m_magHold.launcherThrowRotationValid=false;
+    // LAUNCHER_NATIVE_HOLD_START_END
     m_magHold.mode = mode;
     if (mode != 2) m_magHold.throwStartMs = 0;
     if (mode != 1 && mode != 2) {
@@ -2727,12 +2991,30 @@ void InputHook::PublishMagHold(int32_t mode, bool forceRestore) {
             MagazinePoseView view;
             if (HandWorldRotationFromXr(controllers[0].rotation, referenceRotation,
                     pitch, yaw, handRotation) && ReadMagazinePose(view)) {
+                // LAUNCHER_NATIVE_HOLD_IDENTITY_BEGIN
+                if (view.launcher && (!view.launcherCapture.valid ||
+                        !(view.launcherCapture.identity==m_magHold.launcherCapture.identity)))
+                    m_magHold.seatedValid=false;
+                // LAUNCHER_NATIVE_HOLD_IDENTITY_END
                 if (!m_magHold.seatedValid || !(m_magHold.seatedKey == view.key)) {
                     memcpy(m_magHold.seatedMatrix, view.boneMatrix, sizeof(m_magHold.seatedMatrix));
                     m_magHold.seatedKey = view.key;
                     m_magHold.seatedValid = true;
                 }
+                // LAUNCHER_NATIVE_HOLD_CAPTURE_BEGIN
+                if (view.launcher && view.launcherCapture.valid) {
+                    m_magHold.launcherCapture=view.launcherCapture;
+                    memcpy(m_magHold.seatedMatrix,view.launcherCapture.seated[0],sizeof(m_magHold.seatedMatrix));
+                    capturedLauncher=true;
+                }
+                // LAUNCHER_NATIVE_HOLD_CAPTURE_END
                 if (mode == 1) {
+                    if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher())
+                        Log("[ManualReload] Launcher visual capture: bone=%d count=%d usable=%d basisLengths=(%.3f,%.3f,%.3f); CPU pose, pixels unverified",
+                            view.key.bone, view.key.count, UsableMagazineMatrix(m_magHold.seatedMatrix),
+                            player::Vec3{m_magHold.seatedMatrix[0], m_magHold.seatedMatrix[1], m_magHold.seatedMatrix[2]}.length(),
+                            player::Vec3{m_magHold.seatedMatrix[4], m_magHold.seatedMatrix[5], m_magHold.seatedMatrix[6]}.length(),
+                            player::Vec3{m_magHold.seatedMatrix[8], m_magHold.seatedMatrix[9], m_magHold.seatedMatrix[10]}.length());
                     float world[16] = {};
                     MultiplyMatrix(m_magHold.seatedMatrix, view.componentMatrix, world);
                     for (int row = 0; row < 3; ++row)
@@ -2741,10 +3023,27 @@ void InputHook::PublishMagHold(int32_t mode, bool forceRestore) {
                     memcpy(m_magHold.grabHandRotation, handRotation, sizeof(handRotation));
                     m_magHold.grabRotationValid = true;
                 }
+                // LAUNCHER_NATIVE_ACQUIRE_WRITE_BEGIN
+                if (launcher && mode==1 && capturedLauncher)
+                    capturedLauncher=m_launcherMagazine.Paint(LauncherContext(view),nullptr,&view.launcherCapture,1);
+                // LAUNCHER_NATIVE_ACQUIRE_WRITE_END
             }
         }
     }
+    // LAUNCHER_NATIVE_HOLD_RESULT_BEGIN
+    if (launcher && mode==1 && !capturedLauncher) {
+        m_magHold=previous;
+        ReleaseSRWLockExclusive(&m_magHoldLock);
+        const auto diagnostic=m_launcherMagazine.Diagnostic();
+        Log("[LauncherReload] Grab not committed: outcome=%s writeStatus=%u; phase/mag/ammo retained",
+            diagnostic.outcome,static_cast<unsigned>(diagnostic.writeStatus));
+        return false;
+    }
+    // LAUNCHER_NATIVE_HOLD_RESULT_END
     ReleaseSRWLockExclusive(&m_magHoldLock);
+    // LAUNCHER_NATIVE_HOLD_RETURN_BEGIN
+    return true;
+    // LAUNCHER_NATIVE_HOLD_RETURN_END
 }
 
 void InputHook::PublishMagThrow(const float originWorld[3],
@@ -2760,6 +3059,13 @@ void InputHook::PublishMagThrow(const float originWorld[3],
 
 void InputHook::RestoreMagBoneSeated() {
     // Caller holds m_magPoseLock and m_magHoldLock exclusively.
+    // LAUNCHER_NATIVE_RESTORE_BEGIN
+    if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher()) {
+        if (config::Get().manual_reload_shotgun) RestoreLauncherNativeIdle();
+        else m_launcherMagazine.Clear();
+        return;
+    }
+    // LAUNCHER_NATIVE_RESTORE_END
     if (!m_magHold.seatedValid) return;
     MagazinePoseView view;
     if (!ReadMagazinePose(view, false) || !(view.key == m_magHold.seatedKey)) return;
@@ -3068,9 +3374,14 @@ bool InputHook::ApplyMagBoneOverride() {
     hold = m_magHold;
     ReleaseSRWLockShared(&m_magHoldLock);
     if (!m_motionControlsEnabled.load(std::memory_order_acquire)) return false;
+    // LAUNCHER_NATIVE_IDLE_BEGIN
+    const bool launcher=WeaponAimSystem::Instance().IsEquippedWeaponLauncher();
+    if (launcher && !config::Get().manual_reload_shotgun) {m_launcherMagazine.Clear();return false;}
+    if (launcher && hold.mode==0) return RestoreLauncherNativeIdle();
+    // LAUNCHER_NATIVE_IDLE_END
     if (hold.mode == 0) return ApplyRevolverIdleExtras();
     MagazinePoseView view;
-    if (!ReadMagazinePose(view)) return false;
+    if (!ReadMagazinePose(view, !launcher, launcher)) return false;
     if (!hold.seatedValid || !(hold.seatedKey == view.key)) {
         static std::atomic<uint64_t> nextOwnershipLogMs{0};
         const uint64_t now = GetTickCount64();
@@ -3180,6 +3491,29 @@ bool InputHook::ApplyMagBoneOverride() {
     worldMatrix[13] = desiredWorld[1];
     worldMatrix[14] = desiredWorld[2];
     worldMatrix[15] = 1.0f;
+    // LAUNCHER_NATIVE_CARRIED_BEGIN
+    if (launcher) {
+        if (!hold.launcherCapture.valid) return false;
+        if (hold.mode==2) {
+            if (!hold.launcherThrowRotationValid) return false;
+            for (int row=0;row<3;++row) for (int column=0;column<3;++column)
+                worldMatrix[row*4+column]=hold.launcherThrowRotation[row*3+column];
+        }
+        float desired[16]={};
+        if (!MagazineWorldToComponent(view.componentMatrix,worldMatrix,desired)) return false;
+        const bool painted=m_launcherMagazine.Paint(LauncherContext(view),desired,&hold.launcherCapture,hold.mode);
+        if (!painted) {
+            static std::atomic<uint64_t> nextLauncherCarryFailure{0};
+            if (nowMs>=nextLauncherCarryFailure.load(std::memory_order_relaxed)) {
+                nextLauncherCarryFailure.store(nowMs+2000,std::memory_order_relaxed);
+                const auto diagnostic=m_launcherMagazine.Diagnostic();
+                Log("[LauncherReload] Carry paint deferred: mode=%d outcome=%s writeStatus=%u; no idle reset/refill",
+                    hold.mode,diagnostic.outcome,static_cast<unsigned>(diagnostic.writeStatus));
+            }
+        }
+        return painted;
+    }
+    // LAUNCHER_NATIVE_CARRIED_END
     float boneResult[16] = {};
     if (handRotationReady && hold.grabRotationValid) {
         float inverseComponent[16] = {};
@@ -3227,6 +3561,10 @@ bool InputHook::ApplyMagBoneOverride() {
 bool InputHook::ReapplyWeaponPose(void* component) {
     // Original callback cadence: run for every native animation notification,
     // before checking whether that component is the tracked weapon.
+    // LAUNCHER_NATIVE_CALLBACK_BEGIN
+    if (WeaponAimSystem::Instance().IsEquippedWeaponLauncher()) ApplyLauncherForCallback(component);
+    else
+    // LAUNCHER_NATIVE_CALLBACK_END
     ApplyMagBoneOverride();
     if (!component || !m_motionControlsEnabled.load(std::memory_order_acquire))
         return false;

@@ -1,6 +1,7 @@
 #include "XRInput.hpp"
 #include "XInputBridge.hpp"
 #include "../core/VRMod.hpp"
+#include "../xr/OpenXRContext.hpp"
 #include <cstring>
 #include <cmath>
 #include <cstdio>
@@ -289,7 +290,7 @@ bool XRInput::SyncActions() {
     return synchronized;
 }
 
-void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime) {
+void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime,const XrPosef* stableFromLocal) {
     if (hand < 0 || hand > 1 || !m_session) return;
     ControllerState& ctrl = m_controllers[hand];
     XrAction poseAction = (hand == 0) ? m_leftPose : m_rightPose;
@@ -313,6 +314,13 @@ void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime) {
 
     if (poseState.isActive) {
         locationResult = xrLocateSpace(poseSpace, m_space, displayTime, &location);
+        XrPosef stablePose;
+        const bool stableValid=XR_SUCCEEDED(locationResult) &&
+            (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+            (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+            xr::MapLocatedTrackingPose(stableFromLocal,location.pose,stablePose);
+        if (stableValid) location.pose=stablePose;
+        else location.locationFlags=0;
         const bool positionValid =
             (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
         const bool orientationValid =
@@ -350,7 +358,8 @@ void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime) {
             if (XR_SUCCEEDED(xrLocateSpace(m_rightAimPoseSpace, m_space,
                                            displayTime, &aimLocation)) &&
                 (aimLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
-                (aimLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+                (aimLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
+                xr::MapLocatedTrackingPose(stableFromLocal,aimLocation.pose,aimLocation.pose)) {
                 ctrl.aimPosition[0] = aimLocation.pose.position.x;
                 ctrl.aimPosition[1] = aimLocation.pose.position.y;
                 ctrl.aimPosition[2] = aimLocation.pose.position.z;
@@ -483,9 +492,13 @@ void XRInput::LogCurrentInteractionProfiles() const {
 }
 
 void XRInput::UpdateControllerStates(XrTime displayTime) {
+    // One origin snapshot for both grip poses and the right aim pose. Never
+    // mix origins if a reference-space notification arrives between hands.
+    XrPosef stableFromLocal;
+    const bool originValid=xr::OpenXRContext::Instance().StableFromLocalAt(displayTime,stableFromLocal);
     AcquireSRWLockExclusive(&m_controllerLock);
-    UpdateControllerStateUnlocked(0, displayTime);
-    UpdateControllerStateUnlocked(1, displayTime);
+    UpdateControllerStateUnlocked(0,displayTime,originValid ? &stableFromLocal : nullptr);
+    UpdateControllerStateUnlocked(1,displayTime,originValid ? &stableFromLocal : nullptr);
     ++m_generation;
     ReleaseSRWLockExclusive(&m_controllerLock);
 }

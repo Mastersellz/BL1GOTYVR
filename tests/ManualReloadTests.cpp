@@ -1,4 +1,5 @@
 #include "../src/input/MagazinePose.hpp"
+#include "../src/input/ManualReloadBinding.hpp"
 #include "../src/input/WeaponPosePolicy.hpp"
 #include "../src/player/TrackingSpace.hpp"
 #include "../src/render/ReloadHighlight.hpp"
@@ -202,6 +203,60 @@ static void Owner() {
     Check(input::UseNativeIkAttachment(owner, true, true), "new valid rig failed to acquire attachment");
 }
 
+static void Families() {
+    auto choose = [](const auto& bones) {
+        input::ManualReloadBoneChoice result;
+        for (int i = 0; i < static_cast<int>(bones.size()); ++i)
+            result.Consider(bones[i], i);
+        return result.index;
+    };
+    // Historical game log, rocket-launcher mesh, 2026-11-17. It was excluded
+    // despite a real b_mag binding at 4/6; body/barrel/doors must remain seated.
+    Check(choose(std::array{"b_body", "b_barrel", "b_door1", "b_door2", "b_mag", "b_handle"}) == 4,
+          "recorded six-bone rocket launcher is not manually reloadable");
+    Check(choose(std::array{"b_body", "b_trigger", "b_mag", "b_charge", "b_muzzle_flash"}) == 2,
+          "recorded SMG binding changed");
+    for (const char* piece : {"b_clip", "b_mag", "b_loader", "B_Clip", "b_magazine"})
+        Check(choose(std::array{"b_body", "b_trigger", piece, "b_muzzle_flash"}) == 2,
+              "legacy pistol/rifle/shotgun/sniper reload binding changed");
+    Check(choose(std::array{"b_body", "b_shell6", "b_cylinder", "b_shell1"}) == 2,
+          "individual rounds stole the existing revolver cylinder");
+    Check(choose(std::array{"b_body", "b_shell6", "b_cylinder", "b_loader", "b_clip"}) == 3,
+          "first legacy clip/mag/loader priority changed");
+    for (const char* piece : {"b_rocket", "b_rocket01", "b_shell_08", "B_AMMO", "b_drum", "b_battery", "b_cell2", "cartridge"})
+        Check(choose(std::array{"b_body", "b_trigger", piece, "b_muzzle_flash"}) == 2,
+              "explicit detachable-ammo alias rejected");
+    Check(choose(std::array{"b_body", "b_barrel", "b_door1", "b_muzzle_flash", "b_handle"}) == -1,
+          "unsupported weapon moved its body/barrel or invented a magazine");
+    for (const char* nonPiece : {"b_rocket_launcher", "b_rocket_socket", "b_shell_eject", "b_ammo_spawn", "b_drum_body", "b_cell_muzzle"})
+        Check(input::ManualReloadBonePriority(nonPiece, 1) == -1,
+              "projectile socket/ejection/body falsely selected as reload geometry");
+    Check(input::ManualReloadBonePriority("b_rocket", 0) == -1, "new alias moved the root bone");
+    Check(input::ManualReloadBonePriority(nullptr, 1) == -1 &&
+          input::ManualReloadBonePriority("", 1) == -1 &&
+          input::ManualReloadBonePriority("b_mag", -1) == -1 &&
+          input::ManualReloadBonePriority("b_mag", 256) == -1, "invalid bone identity accepted");
+}
+
+static void BindingCache() {
+    Check(input::ManualReloadScanCacheIndex(-1, -1) == -1, "loading mesh permanently marked unsupported");
+    Check(input::ManualReloadScanCacheIndex(-1, 6) == -2, "completed unsupported scan not cached");
+    Check(input::ManualReloadScanCacheIndex(4, 6) == 4, "rocket mag binding rejected");
+    Check(input::ManualReloadScanCacheIndex(2, 9) == 2, "SMG binding rejected after weapon swap");
+    Check(input::ManualReloadScanCacheIndex(6, 6) == -1 &&
+          input::ManualReloadScanCacheIndex(2, 257) == -1 &&
+          input::ManualReloadScanCacheIndex(0, 0) == -1, "invalid scan became a live binding");
+    // Retry after loading: no need to change away/back to the same mesh.
+    int cached = input::ManualReloadScanCacheIndex(-1, -1);
+    Check(cached == -1, "pending scan lost retry state");
+    cached = input::ManualReloadScanCacheIndex(4, 6);
+    Check(cached == 4, "resolved launcher did not become eligible");
+    Check(!input::ManualReloadRetryDue(-1, 100, 600), "pending scan repeated on every render callback");
+    Check(input::ManualReloadRetryDue(-1, 600, 600), "pending scan never retried after cooldown");
+    Check(!input::ManualReloadRetryDue(-2, 1000, 0) && !input::ManualReloadRetryDue(4, 1000, 0),
+          "completed metadata was needlessly rescanned");
+}
+
 int main(int argc, char** argv) {
     try {
         Check(argc == 2, "specify a test case");
@@ -213,6 +268,8 @@ int main(int argc, char** argv) {
         else if (test == "projection") Projection();
         else if (test == "capture") Capture();
         else if (test == "owner") Owner();
+        else if (test == "families") Families();
+        else if (test == "binding_cache") BindingCache();
         else throw std::runtime_error("unknown test case");
         std::printf("PASS: manual_reload_%s\n", argv[1]);
         return 0;

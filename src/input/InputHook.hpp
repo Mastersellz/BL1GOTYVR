@@ -6,7 +6,13 @@
 #include <cstdint>
 #include "TurnController.hpp"
 #include "MagazinePose.hpp"
+#include "ManualReloadReadiness.hpp"
+// LAUNCHER_NATIVE_HEADER_INCLUDE_BEGIN
+#include "LauncherMagazineRuntime.hpp"
+// LAUNCHER_NATIVE_HEADER_INCLUDE_END
 #include "WeaponPosePolicy.hpp"
+#include "PhysicalHandInteractions.hpp"
+#include "ManualGrenadeBridge.hpp"
 #include "../player/TrackingSpace.hpp"
 
 namespace bl1gotyvr { namespace input {
@@ -130,6 +136,8 @@ private:
                                      bool actionDown, bool squeezeDown,
                                      uint64_t nowMs);
     void ResetManualReload();
+    bool UpdateManualGrenade(const ControllerState& left, uint64_t nowMs,
+                              bool eligible, bool offhandBlocked);
     // True while the left hand is inside a mag-action zone (mag well or
     // pouch); the left trigger is captured for the grab during these phases.
     bool IsLeftGripCaptured() const { return m_shotgunReload.gripCaptured; }
@@ -194,20 +202,16 @@ private:
     };
     PhysicalMeleeTracker m_melee[2] = {};
 
-    /* Manual reload: hold X to release, LT to extract/drop, acquire a fresh
+    /* Manual reload: hover/grab the seated mag directly with LT, extract/drop, acquire a fresh
        mag at the left hip and release LT at the weapon to seat it. */
     struct ShotgunReloadSequencer {
-        enum class Phase : uint8_t { Idle = 0, MagReleased, MagOut, NeedMag, NewMag };
+        enum class Phase : uint8_t { Idle = 0, MagOut = 2, NeedMag, NewMag };
         Phase phase = Phase::Idle;
         uintptr_t weapon = 0;
         bool wellLatched = false;
         bool pouchLatched = false;
-        bool xWasDown = false;
-        bool magReleaseArmed = false;
-        uint64_t xHoldSinceMs = 0;
         bool gripWasDown = false;
         bool gripCaptured = false;
-        bool forwardCurrentPress = true;
         bool wellAnchorValid = false;
         float wellAnchor[3] = {};
         float lastLeftPos[3] = {};
@@ -217,9 +221,11 @@ private:
         uint64_t lastSpinHapticMs = 0;
         uint64_t enteredPhaseMs = 0;
         uint64_t cooldownUntilMs = 0;
-        uint64_t keyboardReloadPulseUntilMs = 0;
     };
     ShotgunReloadSequencer m_shotgunReload = {};
+    GrenadeGesture m_grenadeGesture;
+    uint64_t m_grenadeToken = 0;
+    GrenadeCommand m_grenadeCommand;
     /* Visible mag: drives the weapon mesh b_clip bone from the render path. */
     struct MagHoldParams {
         int32_t mode = 0;   // Original path: 0=game, 1=carried, 2=thrown, 3=swing-out
@@ -233,6 +239,11 @@ private:
         float grabMagRotation[9] = {};   // mag world rotation at grab (row-vector)
         float seatedMatrix[16] = {};     // pristine component-space bone matrix
         float hammerCockedMatrix[16] = {};  // cached cocked hammer matrix
+        // LAUNCHER_NATIVE_HOLD_FIELDS_BEGIN
+        LauncherBranchCapture launcherCapture;
+        float launcherThrowRotation[9]={};
+        bool launcherThrowRotationValid=false;
+        // LAUNCHER_NATIVE_HOLD_FIELDS_END
     };
     mutable SRWLOCK m_magHoldLock = SRWLOCK_INIT;
     SRWLOCK m_magPoseLock = SRWLOCK_INIT; // Serialize the original multi-thread callback path.
@@ -240,11 +251,26 @@ private:
     struct MagazinePoseView {
         MagazinePoseKey key;
         int matrixOffset = 0;
+        uint64_t poseUpdatedMs = 0;
         float componentMatrix[16] = {};
         float boneMatrix[16] = {};
+        // LAUNCHER_NATIVE_VIEW_FIELDS_BEGIN
+        bool launcher=false;
+        LauncherBranchCapture launcherCapture;
+        // LAUNCHER_NATIVE_VIEW_FIELDS_END
     };
-    bool ReadMagazinePose(MagazinePoseView& view, bool readBone = true) const;
-    void PublishMagHold(int32_t mode, bool forceRestore = false);
+    bool ReadMagazinePose(MagazinePoseView& view, bool readBone = true, bool nativeLauncher = false) const;
+    // LAUNCHER_NATIVE_METHODS_BEGIN
+    LauncherPoseContext LauncherContext(const MagazinePoseView& view) const;
+    bool RestoreLauncherNativeIdle(); // Caller holds m_magPoseLock; never materializes idle.
+    bool TrySeatLauncherMagazine();
+    bool TryPublishLauncherThrow(const float origin[3],const float velocity[3]);
+    void ApplyLauncherForCallback(void* component);
+    mutable LauncherMagazineRuntime m_launcherMagazine;
+    // LAUNCHER_NATIVE_METHODS_END
+    void RefreshManualReloadReadiness(bool eligible);
+    ManualReloadReadiness m_reloadReadiness;
+    bool PublishMagHold(int32_t mode, bool forceRestore = false);
     void PublishMagThrow(const float originWorld[3], const float velocityWorld[3]);
     bool ApplyMagBoneOverride();
     void RestoreMagBoneSeated();

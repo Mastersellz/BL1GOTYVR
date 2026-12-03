@@ -8,8 +8,17 @@
 #include "../input/XRInput.hpp"
 #include "../render/TextureViewCache.hpp"
 #include "../render/FrameProfiler.hpp"
+#include "SteamFrameDiagnostics.hpp"
+#include "StableTrackingSpace.hpp"
 
 namespace bl1gotyvr { namespace xr {
+
+enum class PauseMenuTransition { None, Enter, Leave };
+
+constexpr PauseMenuTransition GetPauseMenuTransition(bool wasPaused, bool paused) {
+    return wasPaused == paused ? PauseMenuTransition::None
+        : paused ? PauseMenuTransition::Enter : PauseMenuTransition::Leave;
+}
 
 struct StereoRenderTicket {
     bool valid = false;
@@ -39,6 +48,8 @@ struct StereoRenderTicket {
     uintptr_t motionPawn = 0;
     uintptr_t motionWeapon = 0;
     XrView views[2] = {};
+    SteamPoseStamp steamPoseStamp = {}; // Diagnostic only; empty for VDXR.
+    TrackingPoseStamp trackingPoseStamp={}; // Frozen with this pair, not a later pose.
 };
 
 class FrameLoop {
@@ -156,6 +167,7 @@ private:
     uint32_t m_theaterRecoveryTickets = 0;
     uint32_t m_terminalMissingWeaponPresents = 0;
     std::atomic<bool> m_theaterFallbackActive{false};
+    bool m_pauseMenuActive = false; // Present thread; independent of loading recovery.
     bool m_hasSubmittedStereoProjection = false;
     uint64_t m_lastNativeMultiviewGeneration = 0;
     bool m_submittingNativeEyes = false;
@@ -179,6 +191,9 @@ private:
     DXGI_FORMAT m_captureFormat = DXGI_FORMAT_UNKNOWN;
     UINT m_captureSamples = 0;
     XrView m_capturePairViews[2] = {};
+    SteamPoseStamp m_steamCapturePose[2] = {};
+    int64_t m_steamCaptureQpc[2] = {};
+    XrView m_steamCaptureTicketViews[2] = {};
     XrView m_submissionViews[2] = {};
     bool m_submissionViewsValid = false;
     XrView m_steamSubmittedViews[2] = {};
@@ -189,6 +204,8 @@ private:
     uint64_t m_steamSubmittedReticleSerial = 0;
     bool m_steamTheaterActive = false;
     float m_steamTheaterAspect = 1.0f;
+    uint64_t m_steamPublicationSerial = 0;
+    SteamPublishedPair m_steamPublishedPair = {}; // m_steamSubmissionLock.
     bool m_submissionRightAimValid = false;
     float m_submissionRightAimPosition[3] = {};
     float m_submissionRightAimRotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};

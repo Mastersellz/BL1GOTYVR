@@ -1,0 +1,495 @@
+--- accepted/src/camera/CameraHook.cpp
++++ candidate/src/camera/CameraHook.cpp
+@@ -1,4 +1,5 @@
+ #include "CameraHook.hpp"
++#include "WorldCenter.hpp"
+ #include "PauseMenuStateBridge.hpp"
+ #include "ViewAnchor.hpp"
+ #include "CameraPosePolicy.hpp"
+@@ -220,6 +221,8 @@
+ static RenderCommandConstructorFn s_originalRenderCommandConstructor = nullptr;
+ static ExecuteRenderCommandFn s_originalExecuteRenderCommand = nullptr;
+ static bool s_poseReferenceValid = false;
++static WorldCenter s_worldCenter;
++static SRWLOCK s_poseReferenceLock=SRWLOCK_INIT;
+ static bool s_poseReferenceSimulated = false;
+ static float s_poseReferencePosition[3] = {};
+ static float s_poseReferenceRotation[4] = {};
+@@ -654,9 +657,16 @@
+ }
+ bool GetPoseReference(float position[3], float rotation[4]) {
+     if (!position || !rotation) return false;
+-    memcpy(position, s_poseReferencePosition, sizeof(float) * 3);
+-    memcpy(rotation, s_poseReferenceRotation, sizeof(float) * 4);
+-    return true;
++    AcquireSRWLockShared(&s_poseReferenceLock);
++    const bool valid=s_poseReferenceValid && s_worldCenter.valid &&
++        s_worldCenter.simulated==xr::FrameLoop::Instance().IsDesktopTestMode() &&
++        (s_worldCenter.simulated || s_worldCenter.session==xr::OpenXRContext::Instance().GetTrackingSessionGeneration());
++    if (valid) {
++        memcpy(position,s_poseReferencePosition,sizeof(float)*3);
++        memcpy(rotation,s_poseReferenceRotation,sizeof(float)*4);
++    }
++    ReleaseSRWLockShared(&s_poseReferenceLock);
++    return valid;
+ }
+ void SuppressRecoilTick(bool firing) {
+     if (!IsViewportPoseThread(GetCurrentThreadId(),
+@@ -910,6 +920,8 @@
+     xr::StereoRenderTicket ticket = {};
+     if (!frameLoop.AcquireRenderTicket(ticket) || ticket.eye != 0 ||
+         ticket.motionPosePrepared) return false;
++    if (ticket.trackingPoseStamp.sessionGeneration!=s_worldCenter.session ||
++        ticket.trackingPoseStamp.sessionGeneration!=xr::OpenXRContext::Instance().GetTrackingSessionGeneration()) return false;
+     ApplyQueuedVrTurn(camera);
+     SuppressRecoilTick(weaponAim.IsFireActive());
+     if (!CameraRead(camera.cameraCacheRotation, ticket.baseRotation,
+@@ -1213,20 +1225,34 @@
+             const float* headRotation = simulatedPose
+                 ? simulatedRotation : renderTicket.headRotation;
+ 
+-            if (s_poseReferenceValid && s_poseReferenceSimulated != simulatedPose)
+-                s_poseReferenceValid = false;
+-            if (eye == 0 && s_recenterRequested.exchange(false, std::memory_order_acq_rel))
+-                s_poseReferenceValid = false;
+-            if (!s_poseReferenceValid) {
+-                memcpy(s_poseReferencePosition, headPosition, sizeof(s_poseReferencePosition));
+-                memcpy(s_poseReferenceRotation, headRotation, sizeof(s_poseReferenceRotation));
+-                memcpy(s_aimBasisRotation, headRotation, sizeof(s_aimBasisRotation));
++            const bool centerRequested=s_recenterRequested.load(std::memory_order_acquire);
++            const auto centerIdentity=input::WeaponAimSystem::Instance().GetPlayerIdentity();
++            const bool centerGameplayReady=centerIdentity.pawnValid && centerIdentity.controller==camera.controllerAddress;
++            const uint64_t trackingSession=simulatedPose ? 0 : renderTicket.trackingPoseStamp.sessionGeneration;
++            if (!simulatedPose && trackingSession!=openXR.GetTrackingSessionGeneration()) __leave;
++            const bool newTrackingBasis=!s_worldCenter.valid || s_worldCenter.simulated!=simulatedPose ||
++                s_worldCenter.session!=trackingSession;
++            if (newTrackingBasis || (eye==0 && centerRequested)) {
++                // Only the first eye can establish a basis. Invalid/inferred
++                // startup poses and menus must not become a permanent center.
++                WorldCenter candidate=s_worldCenter;
++                if (eye!=0 || !candidate.Capture(simulatedPose,trackingSession,
++                        renderTicket.trackingPoseStamp.fullyTracked,centerGameplayReady,headPosition,headRotation))
++                    __leave;
++                AcquireSRWLockExclusive(&s_poseReferenceLock);
++                s_worldCenter=candidate;
++                memcpy(s_poseReferencePosition,s_worldCenter.position,sizeof(s_poseReferencePosition));
++                memcpy(s_poseReferenceRotation,s_worldCenter.rotation,sizeof(s_poseReferenceRotation));
++                memcpy(s_aimBasisRotation,s_worldCenter.rotation,sizeof(s_aimBasisRotation));
+                 s_aimBasisValid = true;
+                 s_poseReferenceSimulated = simulatedPose;
+                 s_poseReferenceValid = true;
++                ReleaseSRWLockExclusive(&s_poseReferenceLock);
++                if (centerRequested) s_recenterRequested.exchange(false,std::memory_order_acq_rel);
+                 player::ArmIKSystem::Instance().RequestRoomScaleReset();
+-                Log("[Camera] 6DoF tracking reference captured at pair=%llu",
+-                    static_cast<unsigned long long>(renderTicket.pairSerial));
++                Log("[WorldCenter] Upright 6DoF origin captured: pair=%llu session=%llu simulated=%d; retained across pawn/weapon/menu/vehicle changes",
++                    static_cast<unsigned long long>(renderTicket.pairSerial),
++                    static_cast<unsigned long long>(trackingSession),simulatedPose);
+             }
+ 
+             const float inverseReference[4] = {
+@@ -2785,7 +2811,6 @@
+         s_vehicleAnchorKind.store(0, std::memory_order_release);
+         s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
+         ClearVehiclePose();
+-        s_recenterRequested.store(true, std::memory_order_release);
+         s_gamePitchReferenceValid.store(false, std::memory_order_release);
+         s_vehicleExitRecoveryUntilMs.store(
+             GetTickCount64() + 10000, std::memory_order_release);
+@@ -2861,7 +2886,6 @@
+     s_vehicleAnchorKind.store(1, std::memory_order_release);
+     s_vehicleBoneProbeComplete.store(true, std::memory_order_release);
+     s_vehicleAnchorReady.store(true, std::memory_order_release);
+-    s_recenterRequested.store(true, std::memory_order_release);
+     s_gamePitchReferenceValid.store(false, std::memory_order_release);
+     s_vehicleEnterPending.store(true, std::memory_order_release);
+     Log("[VehicleCamera] Fast entry: vehicle=%p component=%p steeringLocal=(%.1f,%.1f,%.1f)",
+@@ -2912,7 +2936,6 @@
+         s_vehicleAnchorKind.store(1, std::memory_order_release);
+         s_vehicleBoneProbeComplete.store(true, std::memory_order_release);
+         s_vehicleAnchorReady.store(true, std::memory_order_release);
+-        s_recenterRequested.store(true, std::memory_order_release);
+         s_gamePitchReferenceValid.store(false, std::memory_order_release);
+         s_vehicleEnterPending.store(true, std::memory_order_release);
+         Log("[VehicleCamera] Direct anchor resolved: vehicle=%p component=%p "
+@@ -3141,7 +3164,6 @@
+             s_vehicleAnchorKind.store(0, std::memory_order_release);
+             s_vehicleLocationOffset.store(-1, std::memory_order_release);
+             s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
+-            s_recenterRequested.store(true, std::memory_order_release);
+             s_gamePitchReferenceValid.store(false, std::memory_order_release);
+             s_vehicleExitRecoveryUntilMs.store(
+                 GetTickCount64() + 10000, std::memory_order_release);
+@@ -3166,7 +3188,6 @@
+         s_vehicleAnchorKind.store(0, std::memory_order_release);
+         s_vehicleLocationOffset.store(-1, std::memory_order_release);
+         s_vehicleBoneProbeComplete.store(false, std::memory_order_release);
+-        s_recenterRequested.store(true, std::memory_order_release);
+         s_gamePitchReferenceValid.store(false, std::memory_order_release);
+         const bool armIkEnabled = player::ArmIKSystem::Instance().IsEnabled();
+         s_vehicleArmIkWasEnabled.store(armIkEnabled, std::memory_order_release);
+--- accepted/src/input/InputHook.cpp
++++ candidate/src/input/InputHook.cpp
+@@ -1504,24 +1504,8 @@
+     }
+ 
+     const auto playerIdentity = WeaponAimSystem::Instance().GetPlayerIdentity();
+-    // Auto-recenter 3s after entering gameplay (pawn+weapon live), so the
+-    // player starts aligned without touching the recenter button.
+-    {
+-        static bool autoRecenterArmed = false;
+-        static bool wasInGame = false;
+-        static uint64_t autoRecenterAtMs = 0;
+-        const bool inGame = playerIdentity.pawnValid && playerIdentity.weaponValid;
+-        if (inGame && !wasInGame) {
+-            autoRecenterArmed = true;
+-            autoRecenterAtMs = now + 3000;
+-        }
+-        wasInGame = inGame;
+-        if (autoRecenterArmed && now >= autoRecenterAtMs) {
+-            autoRecenterArmed = false;
+-            camera::RequestRecenter();
+-            Log("[Input] Auto-recenter after gameplay entry");
+-        }
+-    }
++    // WORLD_CENTER_STABLE_GAMEPLAY: the viewport captures one upright tracked
++    // origin. Weapon availability must never arm a delayed/automatic recenter.
+     const bool brickRigActive =
+         player::ArmIKSystem::Instance().IsBrickRigActive();
+     if (brickRigActive && playerIdentity.weaponValid && m_leftGripDown &&
+--- accepted/src/input/XRInput.cpp
++++ candidate/src/input/XRInput.cpp
+@@ -1,6 +1,7 @@
+ #include "XRInput.hpp"
+ #include "XInputBridge.hpp"
+ #include "../core/VRMod.hpp"
++#include "../xr/OpenXRContext.hpp"
+ #include <cstring>
+ #include <cmath>
+ #include <cstdio>
+@@ -289,7 +290,7 @@
+     return synchronized;
+ }
+ 
+-void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime) {
++void XRInput::UpdateControllerStateUnlocked(int hand, XrTime displayTime,const XrPosef* stableFromLocal) {
+     if (hand < 0 || hand > 1 || !m_session) return;
+     ControllerState& ctrl = m_controllers[hand];
+     XrAction poseAction = (hand == 0) ? m_leftPose : m_rightPose;
+@@ -313,6 +314,13 @@
+ 
+     if (poseState.isActive) {
+         locationResult = xrLocateSpace(poseSpace, m_space, displayTime, &location);
++        XrPosef stablePose;
++        const bool stableValid=XR_SUCCEEDED(locationResult) &&
++            (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
++            (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
++            xr::MapLocatedTrackingPose(stableFromLocal,location.pose,stablePose);
++        if (stableValid) location.pose=stablePose;
++        else location.locationFlags=0;
+         const bool positionValid =
+             (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+         const bool orientationValid =
+@@ -350,7 +358,8 @@
+             if (XR_SUCCEEDED(xrLocateSpace(m_rightAimPoseSpace, m_space,
+                                            displayTime, &aimLocation)) &&
+                 (aimLocation.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+-                (aimLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
++                (aimLocation.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) &&
++                xr::MapLocatedTrackingPose(stableFromLocal,aimLocation.pose,aimLocation.pose)) {
+                 ctrl.aimPosition[0] = aimLocation.pose.position.x;
+                 ctrl.aimPosition[1] = aimLocation.pose.position.y;
+                 ctrl.aimPosition[2] = aimLocation.pose.position.z;
+@@ -483,9 +492,13 @@
+ }
+ 
+ void XRInput::UpdateControllerStates(XrTime displayTime) {
++    // One origin snapshot for both grip poses and the right aim pose. Never
++    // mix origins if a reference-space notification arrives between hands.
++    XrPosef stableFromLocal;
++    const bool originValid=xr::OpenXRContext::Instance().StableFromLocalAt(displayTime,stableFromLocal);
+     AcquireSRWLockExclusive(&m_controllerLock);
+-    UpdateControllerStateUnlocked(0, displayTime);
+-    UpdateControllerStateUnlocked(1, displayTime);
++    UpdateControllerStateUnlocked(0,displayTime,originValid ? &stableFromLocal : nullptr);
++    UpdateControllerStateUnlocked(1,displayTime,originValid ? &stableFromLocal : nullptr);
+     ++m_generation;
+     ReleaseSRWLockExclusive(&m_controllerLock);
+ }
+--- accepted/src/input/XRInput.hpp
++++ candidate/src/input/XRInput.hpp
+@@ -47,7 +47,7 @@
+ 
+ private:
+     XRInput() = default;
+-    void UpdateControllerStateUnlocked(int hand, XrTime displayTime);
++    void UpdateControllerStateUnlocked(int hand, XrTime displayTime,const XrPosef* stableFromLocal);
+ 
+     XrInstance m_instance = XR_NULL_HANDLE;
+     XrSession m_session = XR_NULL_HANDLE;
+--- accepted/src/xr/FrameLoop.cpp
++++ candidate/src/xr/FrameLoop.cpp
+@@ -1472,9 +1472,10 @@
+     float currentHeadRotation[4] = {};
+     XrView currentViews[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+     SteamPoseStamp steamPoseStamp = {};
++    TrackingPoseStamp trackingPoseStamp={};
+     const bool currentPoseValid = openXR.GetPoseSnapshot(
+         currentHeadPosition, currentHeadRotation, currentViews,
+-        openXR.IsSteamRuntime() ? &steamPoseStamp : nullptr);
++        openXR.IsSteamRuntime() ? &steamPoseStamp : nullptr,nullptr,&trackingPoseStamp);
+     input::ControllerState controllers[2] = {};
+     uint64_t controllerGeneration = 0;
+     input::XRInput::Instance().GetControllerSnapshot(
+@@ -1501,6 +1502,7 @@
+         m_activePair.views[0] = currentViews[0];
+         m_activePair.views[1] = currentViews[1];
+         m_activePair.steamPoseStamp = steamPoseStamp;
++        m_activePair.trackingPoseStamp=trackingPoseStamp;
+         // The OpenXR aim pose is the immutable laser, reticle and ballistic ray.
+         // Legacy per-weapon profiles only describe old visual calibration data.
+         m_activePair.aimPitchDegrees = 0.0f;
+--- accepted/src/xr/FrameLoop.hpp
++++ candidate/src/xr/FrameLoop.hpp
+@@ -9,6 +9,7 @@
+ #include "../render/TextureViewCache.hpp"
+ #include "../render/FrameProfiler.hpp"
+ #include "SteamFrameDiagnostics.hpp"
++#include "StableTrackingSpace.hpp"
+ 
+ namespace bl1gotyvr { namespace xr {
+ 
+@@ -48,6 +49,7 @@
+     uintptr_t motionWeapon = 0;
+     XrView views[2] = {};
+     SteamPoseStamp steamPoseStamp = {}; // Diagnostic only; empty for VDXR.
++    TrackingPoseStamp trackingPoseStamp={}; // Frozen with this pair, not a later pose.
+ };
+ 
+ class FrameLoop {
+--- accepted/src/xr/OpenXRContext.cpp
++++ candidate/src/xr/OpenXRContext.cpp
+@@ -187,11 +187,13 @@
+ }
+ 
+ bool OpenXRContext::GetPoseSnapshot(float headPosition[3], float headRotation[4],
+-                                    XrView views[2], SteamPoseStamp* steamStamp, XrTime* locatedTime) const {
++                                    XrView views[2], SteamPoseStamp* steamStamp, XrTime* locatedTime,
++                                    TrackingPoseStamp* trackingStamp) const {
+     AcquireSRWLockShared(&m_poseLock);
+     const bool valid = m_poseValid && m_viewsValid.load();
+     if (steamStamp) *steamStamp = valid ? m_steamPoseStamp : SteamPoseStamp{};
+     if (locatedTime) *locatedTime = valid ? m_locatedTime : 0;
++    if (trackingStamp) *trackingStamp=valid ? m_trackingPoseStamp : TrackingPoseStamp{};
+     if (valid) {
+         memcpy(headPosition, m_headPosition, sizeof(m_headPosition));
+         memcpy(headRotation, m_headRotation, sizeof(m_headRotation));
+@@ -199,6 +201,29 @@
+         views[1] = m_views[1];
+     }
+     ReleaseSRWLockShared(&m_poseLock);
++    return valid;
++}
++
++bool OpenXRContext::TrackingPoseToStable(XrTime time,const XrPosef& local,XrPosef& stable) const {
++    if (NeedsRecovery()) return false;
++    AcquireSRWLockShared(&m_trackingSpaceLock);
++    const bool valid=m_stableTracking.ToStable(time,local,stable);
++    ReleaseSRWLockShared(&m_trackingSpaceLock);
++    return valid;
++}
++
++bool OpenXRContext::StableFromLocalAt(XrTime time,XrPosef& stableFromLocal) const {
++    if (NeedsRecovery()) return false;
++    AcquireSRWLockShared(&m_trackingSpaceLock);
++    const bool valid=m_stableTracking.At(time,stableFromLocal);
++    ReleaseSRWLockShared(&m_trackingSpaceLock);
++    return valid;
++}
++
++bool OpenXRContext::LocalFromStableAt(XrTime time,XrPosef& localFromStable) const {
++    XrPosef stableFromLocal;
++    const bool valid=StableFromLocalAt(time,stableFromLocal);
++    if (valid) localFromStable=InverseTrackingPose(stableFromLocal);
+     return valid;
+ }
+ 
+@@ -378,6 +403,7 @@
+     m_predictedDisplayTime.store(0, std::memory_order_release);
+     m_viewsValid = false;
+     m_poseValid = false;
++    m_trackingPoseStamp={};
+     m_renderedViewValid[0] = m_renderedViewValid[1] = false;
+     m_steamPoseStamp = {};
+     m_leftEye = {};
+@@ -691,6 +717,10 @@
+     spaceCI.poseInReferenceSpace = {};
+     spaceCI.poseInReferenceSpace.orientation.w = 1.0f;
+ 
++    AcquireSRWLockExclusive(&m_trackingSpaceLock);
++    m_stableTracking.Reset();
++    ++m_trackingSessionGeneration;
++    ReleaseSRWLockExclusive(&m_trackingSpaceLock);
+     XrResult r = xrCreateReferenceSpace(m_session, &spaceCI, &m_stageSpace);
+     if (r == XR_SESSION_LOSS_PENDING)
+         RequestRecovery("xrCreateReferenceSpace(LOCAL)", r);
+@@ -1366,10 +1396,15 @@
+         }
+         if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+             const auto& changed = *reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+-            if (UsesWorldLockedHud() && changed.session == m_session &&
+-                changed.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
+-                m_hudReferenceChangeTime.store(changed.changeTime > 0 ? changed.changeTime : 1,
+-                                               std::memory_order_release);
++            if (changed.session==m_session && changed.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) {
++                AcquireSRWLockExclusive(&m_trackingSpaceLock);
++                const bool preserved=m_stableTracking.Record(changed.changeTime,changed.poseValid==XR_TRUE,
++                    changed.poseInPreviousSpace);
++                ReleaseSRWLockExclusive(&m_trackingSpaceLock);
++                Log("[WorldCenter] LOCAL origin change: time=%lld poseValid=%d preserved=%d; no world/HUD reanchor",
++                    static_cast<long long>(changed.changeTime),changed.poseValid==XR_TRUE,preserved);
++                if (!preserved) RequestRecovery("LOCAL origin continuity unavailable",XR_ERROR_POSE_INVALID);
++            }
+             continue;
+         }
+         if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
+@@ -1483,6 +1518,21 @@
+         return false;
+     }
+ 
++    // Convert BOTH eyes before publication. Controls use the same time-indexed
++    // origin, so a runtime recenter cannot separate the world, hands and rays.
++    XrPosef stableFromLocal;
++    const bool originValid=StableFromLocalAt(locInfo.displayTime,stableFromLocal);
++    for (auto& view:views) {
++        XrPosef stable;
++        if (!MapLocatedTrackingPose(originValid ? &stableFromLocal : nullptr,view.pose,stable)) {
++            AcquireSRWLockExclusive(&m_poseLock);
++            m_poseValid=false;m_viewsValid=false;
++            ReleaseSRWLockExclusive(&m_poseLock);
++            return false;
++        }
++        view.pose=stable;
++    }
++
+     AcquireSRWLockExclusive(&m_poseLock);
+     m_poseValid = (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
+                   (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT);
+@@ -1618,6 +1668,9 @@
+         m_steamPoseStamp.displayTime = locInfo.displayTime;
+     }
+     m_locatedTime = locInfo.displayTime;
++    m_trackingPoseStamp={m_trackingSessionGeneration.load(std::memory_order_acquire),
++        (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT)!=0 &&
++        (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT)!=0};
+     m_viewsValid = true;
+     ReleaseSRWLockExclusive(&m_poseLock);
+     return true;
+@@ -1643,6 +1696,11 @@
+     const XrCompositionLayerBaseHeader* layers[3] = {};
+     bool hudLockHeld = false;
+     bool reticleLockHeld = false;
++
++    // Textures/frozen view poses are in stable application coordinates, but
++    // OpenXR layers MUST name the LOCAL coordinates valid at submission time.
++    XrPosef localFromStable=IdentityTrackingPose();
++    if (!LocalFromStableAt(endInfo.displayTime,localFromStable)) submitProjectionLayer=false;
+ 
+     if (submitProjectionLayer && m_viewsValid && ShouldRender()) {
+         if (m_theaterAnchored) {
+@@ -1662,7 +1720,7 @@
+             }
+ 
+             projViews[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+-            projViews[i].pose = submittedView.pose;
++            projViews[i].pose = ComposeTrackingPoses(localFromStable,submittedView.pose);
+             // The blit centers the asymmetric runtime FOV vertically. Describe
+             // those exact rays to the compositor or rotational reprojection
+             // makes the world swim with head yaw/pitch/roll.
+@@ -1703,7 +1761,8 @@
+                     m_hudPreparedHorizontalOffset,
+                     m_hudPreparedVerticalOffset,
+                     -m_hudPreparedDistance};
+-                if (m_hudPreparedWorldLocked) hudLayer.pose = m_hudPreparedPose;
++                if (m_hudPreparedWorldLocked)
++                    hudLayer.pose=ComposeTrackingPoses(localFromStable,m_hudPreparedPose);
+                 constexpr float kDegreesToRadians = 0.01745329251994329577f;
+                 const float baseWidth = 2.0f * m_hudPreparedDistance * tanf(
+                     m_hudPreparedWidthDegrees * kDegreesToRadians * 0.5f);
+@@ -1742,7 +1801,7 @@
+                     static_cast<int32_t>(m_reticle.width),
+                     static_cast<int32_t>(m_reticle.height)};
+                 reticleLayer.subImage.imageArrayIndex = 0;
+-                reticleLayer.pose = m_reticlePose;
++                reticleLayer.pose=ComposeTrackingPoses(localFromStable,m_reticlePose);
+                 reticleLayer.size = {m_reticleSize, m_reticleSize};
+                 layers[endInfo.layerCount++] =
+                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(
+@@ -1832,7 +1891,9 @@
+         static_cast<int32_t>(m_leftEye.submittedWidth),
+         static_cast<int32_t>(m_leftEye.submittedHeight)};
+     quad.subImage.imageArrayIndex = 0;
+-    quad.pose = m_theaterPose;
++    XrPosef localFromStable=IdentityTrackingPose();
++    const bool trackingOriginValid=LocalFromStableAt(m_frameState.predictedDisplayTime,localFromStable);
++    quad.pose=ComposeTrackingPoses(localFromStable,m_theaterPose);
+     quad.size = {safeWidth, safeWidth / aspect};
+ 
+     const XrCompositionLayerBaseHeader* layers[] = {
+@@ -1840,8 +1901,8 @@
+     XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
+     endInfo.displayTime = m_frameState.predictedDisplayTime;
+     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+-    endInfo.layerCount = ShouldRender() ? 1u : 0u;
+-    endInfo.layers = ShouldRender() ? layers : nullptr;
++    endInfo.layerCount = ShouldRender() && trackingOriginValid ? 1u : 0u;
++    endInfo.layers = endInfo.layerCount ? layers : nullptr;
+ 
+     const XrResult result = xrEndFrame(m_session, &endInfo);
+     const bool resultObserved = ObserveFrameResult("xrEndFrame(theater)", result);
+--- accepted/src/xr/OpenXRContext.hpp
++++ candidate/src/xr/OpenXRContext.hpp
+@@ -12,6 +12,7 @@
+ #include <atomic>
+ #include "SteamFrameDiagnostics.hpp"
+ #include "WorldHudAnchor.hpp"
++#include "StableTrackingSpace.hpp"
+ 
+ namespace bl1gotyvr { namespace xr {
+ 
+@@ -82,8 +83,14 @@
+     bool HasValidPose() const { return m_poseValid; }
+     int GetSessionState() const { return (int)m_sessionState.load(std::memory_order_acquire); }
+     bool GetPoseSnapshot(float headPosition[3], float headRotation[4],
+-                         XrView views[2], SteamPoseStamp* steamStamp = nullptr,
+-                         XrTime* locatedTime = nullptr) const;
++                          XrView views[2], SteamPoseStamp* steamStamp = nullptr,
++                          XrTime* locatedTime = nullptr, TrackingPoseStamp* trackingStamp = nullptr) const;
++    // In-game head/hands/anchors use stable session coordinates. Only located
++    // runtime poses and composition-layer submission cross the LOCAL boundary.
++    bool TrackingPoseToStable(XrTime time,const XrPosef& local,XrPosef& stable) const;
++    bool StableFromLocalAt(XrTime time,XrPosef& stableFromLocal) const;
++    bool LocalFromStableAt(XrTime time,XrPosef& localFromStable) const;
++    uint64_t GetTrackingSessionGeneration() const {return m_trackingSessionGeneration.load(std::memory_order_acquire);}
+ 
+     // Eye data
+     EyeData& GetLeftEye() { return m_leftEye; }
+@@ -151,6 +158,9 @@
+     // Spaces
+     XrSpace m_stageSpace = XR_NULL_HANDLE;
+     XrSpace m_viewSpace = XR_NULL_HANDLE;
++    StableTrackingSpace m_stableTracking;
++    std::atomic<uint64_t> m_trackingSessionGeneration{0}; // Never recycled across session recovery.
++    mutable SRWLOCK m_trackingSpaceLock=SRWLOCK_INIT;
+ 
+     // Frame
+     XrFrameState m_frameState = {XR_TYPE_FRAME_STATE};
+@@ -209,6 +219,7 @@
+     mutable SRWLOCK m_poseLock = SRWLOCK_INIT;
+     SteamPoseStamp m_steamPoseStamp = {}; // Protected by m_poseLock; SteamVR only.
+     XrTime m_locatedTime = 0; // Time of the published views, not the latest xrWaitFrame.
++    TrackingPoseStamp m_trackingPoseStamp={}; // Same publication/lock as eyes/head.
+     float m_ipd = 0.064f;
+     float m_nearPlane = 0.1f;
+     float m_farPlane = 10000.0f;

@@ -1,4 +1,6 @@
 #include "D3D11Hooks.hpp"
+#include "ScopePixelDiagnostic.hpp"
+#include "ScopeDeferredObserver.hpp"
 #include "../display/DisplayHooks.hpp"
 #include "../core/VRMod.hpp"
 #include "../core/globals.hpp"
@@ -576,6 +578,8 @@ static void STDMETHODCALLTYPE HookedCopyResource(ID3D11DeviceContext* context,
                                                   ID3D11Resource* source) {
     oCopyResource(context, destination, source);
     if (s_insidePresent) return;
+    if (scope_diagnostic::Active())
+        scope_diagnostic::ObserveResource(destination, scope_diagnostic::MatchKind::CopyDestination);
     s_hookFiredCount.fetch_add(1, std::memory_order_relaxed);
     if (!s_captureInspectionEnabled.load(std::memory_order_relaxed)) return;
     RememberComposedSource(destination, source);
@@ -590,6 +594,8 @@ static void STDMETHODCALLTYPE HookedResolveSubresource(ID3D11DeviceContext* cont
     oResolveSubresource(context, destination, destinationSubresource,
                         source, sourceSubresource, format);
     if (s_insidePresent) return;
+    if (scope_diagnostic::Active())
+        scope_diagnostic::ObserveResource(destination, scope_diagnostic::MatchKind::ResolveDestination);
     s_hookFiredCount.fetch_add(1, std::memory_order_relaxed);
     if (!s_captureInspectionEnabled.load(std::memory_order_relaxed)) return;
     RememberComposedSource(destination, source);
@@ -669,6 +675,18 @@ static void STDMETHODCALLTYPE HookedOMSetRenderTargets(ID3D11DeviceContext* cont
     if (s_insidePresent) {
         oOMSetRenderTargets(context, viewCount, views, depthView);
         return;
+    }
+    // Independent OFF-by-default diagnostic. Only genuine renderer-owned RTVs
+    // enter the identity matcher; it never dereferences the SDK's candidate.
+    // Observation before forwarding only AddRefs, never copies or changes binds.
+    if (scope_diagnostic::Active()) {
+        for (UINT index = 0; views && index < viewCount && index < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++index) {
+            if (!views[index]) continue;
+            ID3D11Resource* resource = nullptr;
+            views[index]->GetResource(&resource);
+            scope_diagnostic::ObserveResource(resource, scope_diagnostic::MatchKind::RenderTarget);
+            if (resource) resource->Release();
+        }
     }
     s_hookFiredCount.fetch_add(1, std::memory_order_relaxed);
     if (!s_captureInspectionEnabled.load(std::memory_order_relaxed)) {
@@ -1252,14 +1270,6 @@ static void HandleIASetVertexBuffers(
         ID3D11DeviceContext* context, UINT startSlot, UINT bufferCount,
         ID3D11Buffer* const* vertexBuffers, const UINT* strides,
         const UINT* offsets, IASetVertexBuffersFn passthrough) {
-    // TEMP DIAG SteamVR hand-cut: VB hook heartbeat.
-    {
-        static std::atomic<uint64_t> vbHookCalls{0};
-        const uint64_t vbCall = vbHookCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (vbCall % 50000 == 1) {
-            Log("[VanillaHands] VB hook alive: calls=%llu", vbCall);
-        }
-    }
     if (!IsGameDeviceContext(context) || startSlot != 0 ||
         bufferCount == 0 ||
         bufferCount > D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT || !vertexBuffers ||
@@ -1284,33 +1294,8 @@ static void HandleIASetIndexBuffer(ID3D11DeviceContext* context,
                                    DXGI_FORMAT format, UINT offset,
                                    IASetIndexBufferFn passthrough,
                                    void* caller) {
-    // TEMP DIAG SteamVR hand-cut: hook heartbeat independent of all gates.
-    {
-        static std::atomic<uint64_t> ibHookCalls{0};
-        const uint64_t ibCall = ibHookCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (ibCall % 50000 == 1) {
-            Log("[VanillaHands] IB hook alive: calls=%llu", ibCall);
-        }
-    }
     const bool gameContext = IsGameDeviceContext(context);
     if (context == s_gameContext) ReleaseReplacedSourceIndexBuffer();
-    // TEMP DIAG SteamVR hand-cut: capture raw gate inputs before any filter so
-    // the rejecting condition is visible even when no probe fires.
-    {
-        static std::atomic<uint32_t> gateProbe{0};
-        const uint32_t probe = gateProbe.fetch_add(1, std::memory_order_relaxed);
-        if (probe < 25 || probe % 500 == 0) {
-            D3D11_BUFFER_DESC gateDesc = {};
-            if (indexBuffer) indexBuffer->GetDesc(&gateDesc);
-            Log("[VanillaHands] IB gate #%u: insidePresent=%d gameCtx=%d enabled=%d buf=%p fmt=%u off=%u bytes=%u ctx=%p s_gameCtx=%p s_gameDev=%p caller=%p",
-                probe + 1, (int)s_insidePresent, (int)gameContext,
-                (int)s_vanillaHandsFilterEnabled.load(std::memory_order_relaxed),
-                static_cast<void*>(indexBuffer), static_cast<unsigned>(format), offset,
-                gateDesc.ByteWidth, static_cast<void*>(context),
-                static_cast<void*>(s_gameContext), static_cast<void*>(s_gameDevice),
-                caller);
-        }
-    }
     // The game executes its frame draws inside some present paths (SteamVR
     // causal capture), so inside-present calls must still reach the cut
     // detection; only the capture-tracking hooks skip them.
@@ -1514,6 +1499,9 @@ static void STDMETHODCALLTYPE HookedIASetVertexBuffersDeferred(
 
 static void PatchDeferredContextVtable(ID3D11DeviceContext* context) {
     if (!context) return;
+    const auto scopeObserver = scope_diagnostic::AttachDeferredContextObserver(context);
+    Log("[ScopePixelDiagnostic] Deferred RTV observer: context=%p result=%u (OFF until explicit pixel trial)",
+        context, static_cast<unsigned>(scopeObserver));
     void** vtable = *reinterpret_cast<void***>(context);
     if (!vtable) return;
     DWORD oldProtect = 0;
@@ -1804,6 +1792,9 @@ static HRESULT WINAPI HookedPresent(IDXGISwapChain* sc, UINT syncInterval, UINT 
             return oPresent(sc, syncInterval, flags);
         }
         RestoreSourceIndexBuffer(s_gameContext);
+        // Uses only the game's selected immediate context, after engine work and
+        // before VR submission. No native UE3 call or render re-entry is involved.
+        scope_diagnostic::OnPresent(s_gameContext);
         if (config::ReloadIfChanged()) {
             player::ArmIKSystem::Instance().SetVisibilityEnabled(
                 config::Get().hide_player_body_and_arms);
@@ -2248,6 +2239,7 @@ bool InstallHooks() {
     Log("[BL1GOTYVR] ResizeBuffers hook deferred until Present path is stable (target=%p)",
         resizeTarget);
     Log("[BL1GOTYVR] Real DXGI Present hook installed");
+    Log("[ScopePixelDiagnostic] Native ABI 1 available, OFF. Explicit SDK pixel trial only; NOT physical scopes.");
     return true;
 }
 

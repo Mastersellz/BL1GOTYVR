@@ -1,4 +1,6 @@
 #include "../src/render/HudBlitter.hpp"
+#include "../src/render/FullscreenStages.hpp"
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdarg>
@@ -130,6 +132,46 @@ static void Correctness(ID3D11Device* device, ID3D11DeviceContext* context) {
     printf("PASS: %u HUD cases (filtering, opacity, reticle, formats, cache eviction)\n", cases);
 }
 
+static void FullscreenIsolation(ID3D11Device* device, ID3D11DeviceContext* context) {
+    // Deliberately inherit a game GS that emits nothing. The world copy used
+    // to report success while producing no pixels under exactly this state.
+    constexpr char source[] = R"(
+struct Vertex { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
+[maxvertexcount(3)]
+void main(triangle Vertex vertices[3], inout TriangleStream<Vertex> output) {}
+)";
+    ComPtr<ID3DBlob> code, errors;
+    Hr(D3DCompile(source, sizeof(source), nullptr, nullptr, nullptr,
+        "main", "gs_5_0", 0, 0, &code, &errors), "poison GS compilation");
+    ComPtr<ID3D11GeometryShader> poison;
+    Hr(device->CreateGeometryShader(code->GetBufferPointer(), code->GetBufferSize(),
+        nullptr, &poison), "poison GS creation");
+    context->GSSetShader(poison.Get(), nullptr, 0);
+    {
+        bl1gotyvr::render::FullscreenStages stages(context);
+        ComPtr<ID3D11GeometryShader> active;
+        context->GSGetShader(&active, nullptr, nullptr);
+        Check(!active, "fullscreen triangle inherits geometry shader");
+    }
+    ComPtr<ID3D11GeometryShader> restored;
+    context->GSGetShader(&restored, nullptr, nullptr);
+    Check(restored.Get() == poison.Get(), "game GS not restored");
+    std::vector<uint32_t> pixels(32 * 32, 0xff713bca);
+    auto input = Texture(device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.data());
+    auto output = Texture(device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM);
+    auto& blitter = bl1gotyvr::render::HudBlitter::Instance();
+    Check(blitter.Blit(device, context, input.Get(), output.Get(), 1), "poisoned-state blit");
+    const auto result = Readback(device, context, output.Get());
+    Check(memcmp(result.data(), pixels.data(), result.size()) == 0,
+          "GS state caused missing fullscreen image");
+    restored.Reset();
+    context->GSGetShader(&restored, nullptr, nullptr);
+    Check(restored.Get() == poison.Get(), "blitter changed engine GS");
+    context->GSSetShader(nullptr, nullptr, 0);
+    blitter.Shutdown();
+    printf("PASS: fullscreen shader isolation and state restoration\n");
+}
+
 static double Benchmark(ID3D11Device* device, ID3D11DeviceContext* context,
                          Frames& f, bool fused) {
     auto& blitter = bl1gotyvr::render::HudBlitter::Instance();
@@ -187,6 +229,7 @@ int main(int argc, char** argv) {
         Hr(D3D11CreateDevice(nullptr, benchmark ? D3D_DRIVER_TYPE_HARDWARE : D3D_DRIVER_TYPE_WARP,
             nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, &level, &context), "D3D11 device");
         Correctness(device.Get(), context.Get());
+        FullscreenIsolation(device.Get(), context.Get());
         if (benchmark) {
             auto frames = MakeFrames(device.Get(), 4096, 2560, 2708, DXGI_FORMAT_R8G8B8A8_UNORM);
             for (int run = 0; run < 3; ++run) {

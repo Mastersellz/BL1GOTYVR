@@ -1,0 +1,52 @@
+{
+  "status": "experimental-not-user-accepted",
+  "baselineSourceId": "b17f38d42f6f",
+  "measurementBaselineSourceId": "e159778e1197",
+  "contactBaselineSourceId": "cd8b702e380c",
+  "anchorBaselineSourceId": "4ec23a30e78f",
+  "anchorReview": "Local solved-center cache/transport with same fresh profile/token/rig/scale; reset on failure/calibration; bounded cache/SDK observations. Solver, target rotation, sensor fallback and hook scheduling unchanged.",
+  "reloadReadinessBaselineSourceId": "976406665c70",
+  "reloadReadinessReview": "Manual-only correction: readiness must never permit vanilla. Remove R/refill-failure windows, suppress local vanilla across families, retain a fresh magazine on refill failure. Original contact center/radii and same-mag ammo preservation remain unchanged.",
+  "launcherIntegrationReview": "InputHook launcher-only branches project byte-for-byte to the manual-only baseline (test_launcher_integration.py). Native guard now validates a unique zero-input Boolean predicate, rejects shared/foreign hooks and retries failed owned creation/enable with throttling (test_native_reload_blocker.py). SDK changes are confined to install_reload_guard/reload_tick/reload_pre and the conservative native query; actual runtime/headset coverage remains unverified.",
+  "launcherRegressionReview": "0.5.7.5 preserves native hidden idle instead of materializing a third-person branch before LT. Contact reference is distinct from physical availability; grab needs paired write/readback before committing. readBone=false retains the already owned identity across an animation receipt reset, matching other weapons. Only exactly owned pair bytes can be normalized to current native hidden atoms or restored; reference geometry must match original RefSkeleton. Actual-method readiness regression failed before the change and passes after; non-launcher projection remains byte-identical.",
+  "inputSlices": {
+    "suffix": {
+      "before": "276405e454b76616795173c132ea5fac62d801ffa55292792ebf0decd87666d9",
+      "after": "b049faa7d59211fcff8a6ad407102d0677dac5b5b0b511ef1fcc92ba04e6f05a"
+    }
+  },
+  "overrides": {
+    "src/d3d11/D3D11Hooks.cpp": {
+      "before": "eb24abb2828c4c903dcbdb578562f1172328c483c2dd6fccad6c6550abd6da6f",
+      "after": "7c3046cc7395fed4ef0ceedbb074b327a413252f5b87a6dabea7879cb40d8823"
+    },
+    "src/input/InputHook.hpp": {
+      "before": "632196e39cbf496be8faf3b16c60a5c4b6d080d082ad13b0cdf9625719d1630b",
+      "after": "fcbd8c1a23d98c41eae0d9e639cc075b01466d8bb1f20dae3e5e6a3a35485d3c"
+    },
+    "src/input/WeaponAimSystem.cpp": {
+      "before": "2f29d5b969b2c1b3460258f1f0205bb15aa3160dafa590e520c43ff59435dadd",
+      "after": "a1dee3d22080bc7aa598b4c88032cc46a2efc562aac380a936c4090939624bfa"
+    },
+    "src/input/WeaponAimSystem.hpp": {
+      "before": "d887a6069176c215db8998d22f61a2feb44f4d8baf74818e67631a61b69ffb0b",
+      "after": "9214b44d6b478ac4345141caf40d463c38fb49adce14be2bbe0d57229d5563ce"
+    },
+    "src/input/ManualReloadGuard.hpp": {
+      "before": "6f73cbfeee72251cfff4ed83c09090c2bc54ccd57ddc5783be0930cf56041704",
+      "after": "b8ee4119c2de72e9145afa4a40095e07133f7d3a92205fd92595c72b82cd5131"
+    },
+    "src/player/ArmIKSystem.cpp": {
+      "before": "50e7931b38617eeab22ec8699e1f64f2284898b60eac180a766e135a5a8e1d1f",
+      "after": "4f6f2254d22c20bee48837b7b9a870f2c43a2a9fee1ce63cde98e21972f65ea3"
+    },
+    "src/input/ManualGrenadeBridge.cpp": {
+      "before": "cd7bdaf1c2f3a07c21bb12a59fd4113ff7c6d1268afe3573597b485397b78ac2",
+      "after": "9bc6314bcf5bab38f1ae6a0bcedcf766c40c01a250c78830e0f375c59862cee6"
+    },
+    "src/input/ManualGrenadeBridge.hpp": {
+      "before": "751e855241041e7fdf31d20bfeddcfc50e6de00232f510d60284ef7958714f88",
+      "after": "2ab28236caddca0dce6bcac551d34e313991e6fc5a1facc9dbce88e3e3281c7d"
+    }
+  }
+}

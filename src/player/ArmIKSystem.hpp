@@ -123,6 +123,10 @@ public:
                             float position[3], float forward[3], float up[3]) const;
     bool GetLeftGripCenterWorld(float out[3], float rotation[9] = nullptr) const;
     bool GetRenderTrackingFrame(TrackingSpaceFrame& frame) const;
+    bool GetRenderHandFrame(int hand, TrackingSpaceFrame& frame,
+        float position[3], float forward[3], float up[3]) const;
+    bool GetRenderGrenadePositionFrame(TrackingSpaceFrame& frame,
+        float center[3], float forward[3], float up[3], bool& positionAdjusted) const;
     void SetRenderContext(uint64_t renderGeneration, uint64_t targetGeneration,
                           bool forceRebuild = false);
     bool ReapplyRenderPalette();

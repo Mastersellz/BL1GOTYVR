@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary
+*.bmp binary
+*.ico binary
+*.bin binary
+*.zip binary
+# Recorded unified diffs contain required single-space empty context lines.
+*.diff -whitespace

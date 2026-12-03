@@ -1,0 +1,31 @@
+{
+  "version": "0.5.7.6",
+  "sdkVersion": "0.4.3",
+  "userReportedWorking": true,
+  "userFeedback": "funciona bien",
+  "feedbackDate": "2026-12-03",
+  "testedInstalledSourceId": "fb264e408903",
+  "testedInstalledSourceSha256": "fb264e408903819601f1b17ce07327ac1ea34391b7e2f93a169eefb9b95c0b92",
+  "testedInstalledDllSha256": "0ad8e843123ff5f724c42959ea5adf9278a87f74a470a468969a475bca47fbd8",
+  "sdkSourceSha256": "acd5f730133dc5e02ed58a851053749e853e2080c77d4b9e8a72e30d77b48ab6",
+  "launcherBaselineSourceId": "091b6b126add",
+  "launcherBaselineUserReportedWorking": true,
+  "tests": {
+    "CTest": 95,
+    "sdkSimulated": 134,
+    "tooling": 233,
+    "optionalRenderTestsEnabled": false
+  },
+  "publicationChanges": [
+    "Documentation and user acceptance updated",
+    "Historical source comparisons made self-contained with bundled fixtures and a normalized-text hash manifest",
+    "Native implementation, CMake build targets and SDK payload match the tested snapshot; no game binaries, logs, backups or personal installation state are published"
+  ],
+  "identityNote": "The installed fingerprint identifies the tested pre-publication working snapshot. New builds compute their own fingerprint and Git revision; Git text normalization and toolchain differences do not imply a bit-identical DLL.",
+  "exhaustiveRuntimeCoverageVerified": false,
+  "remainingLimits": [
+    "Hardware tracking drift cannot be eliminated by application anchoring",
+    "Unknown runtime origin deltas and fully destroyed XR sessions cannot guarantee physical continuity",
+    "All loading/vehicle/tracking-loss transitions and FPS have not been exhaustively measured"
+  ]
+}

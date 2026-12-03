@@ -1,5 +1,8 @@
 #include "ArmIKSystem.hpp"
+#include "NaturalGrip.hpp"
+#include "../input/GrenadeGripAnchor.hpp"
 #include "PoseFrame.hpp"
+#include "LeftWristBasis.hpp"
 
 #include "TwoBoneIK.hpp"
 #include "../camera/CameraHook.hpp"
@@ -7,6 +10,7 @@
 #include "../config/Config.hpp"
 #include "../core/VRMod.hpp"
 #include "../input/InputHook.hpp"
+#include "../input/GrenadeHandPose.hpp"
 #include "../input/WeaponAimSystem.hpp"
 #include "../input/XRInput.hpp"
 #include "../hook/MinHookWrapper.hpp"
@@ -638,6 +642,17 @@ struct ArmIKSystem::Rig {
     uint64_t lastObservedUpdate = 0;
     uint64_t solvedGeneration = 0;
     uint64_t cachedPoseGeneration = 0;
+    uint64_t cachedTargetGeneration = 0;
+    bool grenadeTravelValid = false;
+    Vec3 grenadePalmTravel;
+    bool cachedGripApplied = false;
+    Vec3 cachedGripCenterOffset;
+    input::GrenadeGripAnchor gripAnchor;
+    float cachedGripClosure = -1.f;
+    uint64_t gripToken = 0, gripStartedMs = 0;
+    int gripDiagnosticCode = -1;
+    uint64_t gripDiagnosticMs = 0;
+    uint64_t gripInputToken = 0;
     BoneMatrix cachedPose[256] = {};
     bool cachedPoseBone[256] = {};
     float cachedLocalToWorld[16] = {};
@@ -1777,6 +1792,18 @@ bool ArmIKSystem::ProbeRig(uint64_t inventoryRequestGeneration) {
         best.backupValid = m_rig->backupValid;
         best.solvedGeneration = m_rig->solvedGeneration;
         best.cachedPoseGeneration = m_rig->cachedPoseGeneration;
+        best.cachedTargetGeneration = m_rig->cachedTargetGeneration;
+        best.grenadeTravelValid = m_rig->grenadeTravelValid;
+        best.grenadePalmTravel = m_rig->grenadePalmTravel;
+        best.cachedGripApplied = m_rig->cachedGripApplied;
+        best.cachedGripCenterOffset = m_rig->cachedGripCenterOffset;
+        best.gripAnchor = m_rig->gripAnchor;
+        best.cachedGripClosure = m_rig->cachedGripClosure;
+        best.gripToken = m_rig->gripToken;
+        best.gripStartedMs = m_rig->gripStartedMs;
+        best.gripDiagnosticCode = m_rig->gripDiagnosticCode;
+        best.gripDiagnosticMs = m_rig->gripDiagnosticMs;
+        best.gripInputToken = m_rig->gripInputToken;
         memcpy(best.cachedPose, m_rig->cachedPose, sizeof(best.cachedPose));
         memcpy(best.cachedPoseBone, m_rig->cachedPoseBone,
                sizeof(best.cachedPoseBone));
@@ -2566,6 +2593,7 @@ void ArmIKSystem::SetRenderContext(uint64_t renderGeneration,
             m_rig->viewmodelTrackingOriginValid = false;
             m_rig->solvedGeneration = 0;
             m_rig->cachedPoseGeneration = 0;
+            m_rig->gripAnchor = {}; // GRIP_ANCHOR_INVALIDATE: native calibration changed.
             memset(m_rig->cachedPoseBone, 0, sizeof(m_rig->cachedPoseBone));
             m_rig->cachedLocalToWorldValid = false;
         }
@@ -2579,6 +2607,7 @@ void ArmIKSystem::SetRenderContext(uint64_t renderGeneration,
         if (m_rig) {
             m_rig->solvedGeneration = 0;
             m_rig->cachedPoseGeneration = 0;
+            m_rig->gripAnchor = {}; // GRIP_ANCHOR_INVALIDATE: explicit rebuild/reset.
             memset(m_rig->cachedPoseBone, 0, sizeof(m_rig->cachedPoseBone));
             m_rig->cachedLocalToWorldValid = false;
         }
@@ -2592,7 +2621,7 @@ void ArmIKSystem::SetRenderContext(uint64_t renderGeneration,
 }
 
 // Sensor closure must follow every palette replay, including pre-render ones.
-static void ApplySensorFingerPose(uintptr_t component);
+static void ApplySensorFingerPose(uintptr_t component, bool skipLeftObjectPose = false);
 
 bool ArmIKSystem::ReapplyRenderPalette() {
     AcquireSRWLockShared(&m_renderContextLock);
@@ -2603,8 +2632,10 @@ bool ArmIKSystem::ReapplyRenderPalette() {
     if (applied) {
         AcquireSRWLockShared(&m_rigLock);
         const uintptr_t component = m_rig && m_rig->valid ? m_rig->component : 0;
+        const bool skipLeft = m_rig && m_rig->cachedGripApplied &&
+            m_rig->cachedPoseGeneration == renderGeneration && m_rig->cachedTargetGeneration == targetGeneration;
         ReleaseSRWLockShared(&m_rigLock);
-        ApplySensorFingerPose(component);
+        ApplySensorFingerPose(component, skipLeft);
     }
     ReleaseSRWLockShared(&m_renderContextLock);
     return applied;
@@ -2621,6 +2652,132 @@ bool ArmIKSystem::GetRenderTrackingFrame(TrackingSpaceFrame& frame) const {
     ReleaseSRWLockShared(&m_targetLock);
     ReleaseSRWLockShared(&m_renderContextLock);
     return valid;
+}
+
+bool ArmIKSystem::GetRenderHandFrame(int hand, TrackingSpaceFrame& frame,
+                                    float position[3], float forward[3], float up[3]) const {
+    AcquireSRWLockShared(&m_renderContextLock);
+    const uint64_t generation = m_renderTargetGeneration;
+    AcquireSRWLockShared(&m_targetLock);
+    const bool valid = m_targets && generation != 0 &&
+        m_targets[generation % kTargetHistorySize].controllerGeneration == generation &&
+        m_targets[generation % kTargetHistorySize].trackingFrame.valid;
+    if (valid) frame = m_targets[generation % kTargetHistorySize].trackingFrame;
+    ReleaseSRWLockShared(&m_targetLock);
+    ReleaseSRWLockShared(&m_renderContextLock);
+    // GetWorldHandTarget revalidates that SAME generation; if retired, fail
+    // closed instead of mixing a new hand pose with the previous tracking frame.
+    return valid && GetWorldHandTarget(generation, hand, position, forward, up);
+}
+
+bool ArmIKSystem::GetRenderGrenadePositionFrame(TrackingSpaceFrame& frame,
+    float center[3], float forward[3], float up[3], bool& positionAdjusted) const {
+    positionAdjusted = false;
+    if (!center || !forward || !up) return false;
+    const auto identity = input::WeaponAimSystem::Instance().GetPlayerIdentity();
+    input::GrenadeGripGeometry heldGeometry;
+    const bool heldProfile = identity.pawnValid && input::ReadHeldGrenadeGripGeometry(
+        identity.controller,identity.pawn,identity.weapon,heldGeometry) && heldGeometry.valid==2;
+    AcquireSRWLockShared(&m_renderContextLock);
+    const uint64_t traceRenderPair=m_renderGeneration;
+    const uint64_t generation = m_renderTargetGeneration;
+    AcquireSRWLockShared(&m_targetLock);
+    TargetSnapshot snapshot = {};
+    if (m_targets && generation != 0)
+        snapshot = m_targets[generation % kTargetHistorySize];
+    const bool targetValid = generation != 0 && snapshot.controllerGeneration == generation &&
+        snapshot.trackingFrame.valid && snapshot.valid[0] && !snapshot.componentSpace;
+    ReleaseSRWLockShared(&m_targetLock);
+    if (!targetValid) {
+        ReleaseSRWLockShared(&m_renderContextLock);
+        return false;
+    }
+    // Exact target axes used by GetWorldHandTarget in the visible baseline.
+    const Vec3 targetForward = RotateByQuat(snapshot.rotation[0], {1, 0, 0});
+    const Vec3 targetUp = RotateByQuat(snapshot.rotation[0], {0, 0, 1});
+    const Vec3 visibleCenter = snapshot.position[0] + targetForward * (.04f * snapshot.trackingFrame.scale);
+    Vec3 correctedCenter = visibleCenter;
+    const char* poseSource="baseline";
+    uint64_t cachedPair=0,cachedTarget=0,anchorAge=UINT64_MAX,traceComponent=0;
+    Vec3 cachedWrist;
+    float cachedClosure=-1.f;
+    bool cachedWristValid=false;
+    AcquireSRWLockShared(&m_rigLock);
+    const bool geometryValid = identity.pawnValid && m_rig && m_rig->valid &&
+        m_rig->localPawn == identity.pawn && m_renderGeneration != 0 &&
+        m_rig->cachedPoseGeneration == m_renderGeneration &&
+        m_rig->cachedTargetGeneration == generation && m_rig->grenadeTravelValid;
+    if (geometryValid)
+        positionAdjusted = input::AdjustGrenadePositionAlongPalm(visibleCenter, snapshot.position[0],
+            m_rig->grenadePalmTravel, snapshot.trackingFrame.scale, correctedCenter);
+    if (positionAdjusted) poseSource="palm-only";
+    if (geometryValid && m_rig->cachedGripApplied && (!heldProfile || m_rig->gripToken==heldGeometry.token)) {
+        // Position only: keep the accepted target rotation/roll and never use
+        // the skeletal component's absolute origin as a world hand anchor.
+        correctedCenter = snapshot.position[0] + m_rig->cachedGripCenterOffset;
+        positionAdjusted = true;
+        poseSource="current-palette";
+    } else if (heldProfile && m_rig && m_rig->valid && m_rig->localPawn==identity.pawn) {
+        // Same token/profile/rig only. The current target can precede its next
+        // palette solve: keep the last solved LOCAL grip instead of returning
+        // to the unrelated 4-cm baseline while fingers retain their grip pose.
+        const input::GrenadeGripAnchorKey key{identity.controller,identity.pawn,identity.weapon,
+            m_rig->component,m_rig->skeletalMesh,m_rig->componentPose,heldGeometry.token};
+        Vec3 transported;
+        if(input::TransportGrenadeGripAnchor(m_rig->gripAnchor,key,snapshot.rotation[0],
+                snapshot.trackingFrame.scale,GetTickCount64(),transported)) {
+            correctedCenter=snapshot.position[0]+transported;
+            positionAdjusted=true;
+            poseSource="transported-local";
+        }
+    }
+    if (m_rig) {
+        cachedPair=m_rig->cachedPoseGeneration; cachedTarget=m_rig->cachedTargetGeneration;
+        cachedClosure=m_rig->cachedGripApplied ? m_rig->cachedGripClosure : -1.f;
+        traceComponent=m_rig->component;
+        const uint64_t now=GetTickCount64();
+        if(m_rig->gripAnchor.valid && now>=m_rig->gripAnchor.updatedMs) anchorAge=now-m_rig->gripAnchor.updatedMs;
+        cachedWristValid=m_rig->valid && m_rig->boneCount>19 && m_rig->cachedPoseBone[19] && m_rig->cachedLocalToWorldValid;
+        if(cachedWristValid) {
+            const auto& matrix=m_rig->cachedPose[19].values;
+            cachedWrist=TransformPosePoint(m_rig->cachedLocalToWorld,{matrix[12],matrix[13],matrix[14]});
+        }
+    }
+    ReleaseSRWLockShared(&m_rigLock);
+    frame = snapshot.trackingFrame;
+    const Vec3 values[] = {correctedCenter, targetForward, targetUp};
+    float* outputs[] = {center, forward, up};
+    for (int i = 0; i < 3; ++i) {
+        outputs[i][0] = values[i].x;
+        outputs[i][1] = values[i].y;
+        outputs[i][2] = values[i].z;
+    }
+    ReleaseSRWLockShared(&m_renderContextLock);
+    // Bounded data-only trace. No live component/bone reads and no scheduling
+    // hook changes. World locations are diagnostic values, not new anchors.
+    if(heldProfile) {
+        static SRWLOCK traceLock=SRWLOCK_INIT;
+        static uint64_t lastToken=0,lastMs=0;
+        static const char* lastSource=nullptr;
+        static unsigned samples=0;
+        const uint64_t now=GetTickCount64();
+        AcquireSRWLockExclusive(&traceLock);
+        if(lastToken!=heldGeometry.token) { lastToken=heldGeometry.token; lastMs=0; samples=0; lastSource=nullptr; }
+        const bool due=samples<40 && (!lastMs || (now>=lastMs && now-lastMs>=250 &&
+            (lastSource!=poseSource || now-lastMs>=1000)));
+        if(due) { lastMs=now; lastSource=poseSource; ++samples; }
+        ReleaseSRWLockExclusive(&traceLock);
+        if(due) Log("[GripPoseNative] token=%llu now=%llu pair=%llu target=%llu cachedPair=%llu cachedTarget=%llu source=%s anchorAgeMs=%llu cachedClosure=%.9g component=%p targetWrist=(%.9g,%.9g,%.9g) cachedWristValid=%d cachedWrist=(%.9g,%.9g,%.9g) publishedCenter=(%.9g,%.9g,%.9g) forward=(%.9g,%.9g,%.9g) up=(%.9g,%.9g,%.9g); cache/target diagnostics, NOT pixels",
+            heldGeometry.token,now,traceRenderPair,generation,cachedPair,cachedTarget,poseSource,anchorAge,cachedClosure,
+            reinterpret_cast<void*>(traceComponent),snapshot.position[0].x,snapshot.position[0].y,snapshot.position[0].z,
+            cachedWristValid,cachedWrist.x,cachedWrist.y,cachedWrist.z,
+            correctedCenter.x,correctedCenter.y,correctedCenter.z,targetForward.x,targetForward.y,targetForward.z,
+            targetUp.x,targetUp.y,targetUp.z);
+    }
+    // Without an accepted current fit or fresh local anchor, keep the visible
+    // baseline; lack of geometry must not cancel a grab.
+    // No live SpaceBases/component reads or skeletal world origin are used.
+    return true;
 }
 
 bool ArmIKSystem::GetLeftGripCenterWorld(float out[3], float rotation[9]) const {
@@ -2729,8 +2886,13 @@ bool ArmIKSystem::ApplyPostAnimation(void* component) {
     const bool applied = renderGeneration != 0 && targetGeneration != 0 &&
         Apply(renderGeneration, targetGeneration, false);
     ReleaseSRWLockShared(&m_renderContextLock);
-    if (applied)
-        ApplySensorFingerPose(targetComponent);
+    if (applied) {
+        AcquireSRWLockShared(&m_rigLock);
+        const bool skipLeft = m_rig && m_rig->cachedGripApplied &&
+            m_rig->cachedPoseGeneration == renderGeneration && m_rig->cachedTargetGeneration == targetGeneration;
+        ReleaseSRWLockShared(&m_rigLock);
+        ApplySensorFingerPose(targetComponent, skipLeft);
+    }
     const int nextEye = xr::FrameLoop::Instance().GetRenderEye();
     static std::atomic<uint64_t> animationLogs[2]{};
     const uint64_t sample = ++animationLogs[nextEye == 1 ? 1 : 0];
@@ -2741,7 +2903,7 @@ bool ArmIKSystem::ApplyPostAnimation(void* component) {
     return applied;
 }
 
-static void ApplySensorFingerPose(uintptr_t component) {
+static void ApplySensorFingerPose(uintptr_t component, bool skipLeftObjectPose) {
     // Drive both hands' fingers from the controllers' capacitive sensors:
     // index follows trigger touch/value, middle/ring/pinky follow the analog
     // squeeze, thumb follows stick/button touch. At rest (sensors off) the
@@ -2779,6 +2941,7 @@ static void ApplySensorFingerPose(uintptr_t component) {
     constexpr float kDegreesToRadians = 0.01745329251994329577f;
     constexpr float kJointFractions[4] = {0.35f, 0.75f, 1.0f, 1.0f};
     for (int hand = 0; hand < 2; ++hand) {
+        if (hand == 0 && skipLeftObjectPose) continue;
         const input::ControllerState& ctrl = controllers[hand];
         if (!ctrl.valid) continue;
         const int wristBone = hand == 0 ? 19 : 44;
@@ -2821,13 +2984,13 @@ static void ApplySensorFingerPose(uintptr_t component) {
             {{thumbBase, thumbBase + 1, thumbBase + 2, thumbBase + 3},
              0.0f, 0.0f},
             {{indexBase, indexBase + 1, indexBase + 2, indexBase + 3},
-             indexAmount, 55.0f},
+              indexAmount, 55.0f},
             {{middleBase, middleBase + 1, middleBase + 2, middleBase + 3},
-             gripAmount, 40.0f},
+              gripAmount, 40.0f},
             {{ringBase, ringBase + 1, ringBase + 2, ringBase + 3},
-             gripAmount, 40.0f},
+              gripAmount, 40.0f},
             {{pinkyBase, pinkyBase + 1, pinkyBase + 2, pinkyBase + 3},
-             gripAmount, 40.0f}
+              gripAmount, 40.0f}
         };
         for (const Finger& finger : fingers) {
             if (finger.maxDegrees <= 0.0f) continue;
@@ -3239,6 +3402,47 @@ bool ArmIKSystem::Apply(uint64_t renderGeneration, uint64_t targetGeneration,
         Quat wristCalibration = ordinaryUnarmed
             ? rig.unarmedWristCalibration[hand]
             : (hand == 1 ? Quat{} : rig.wristCalibration[hand]);
+        // LEFT_WRIST_BASIS_BEGIN: known left-palm schema only. Do not calibrate
+        // against the user's initial controller angle or modify the hand target,
+        // wrist position, right hand, grenade transform or persistent settings.
+        const bool leftNeedsBasis = hand == 0 && !targets.componentSpace &&
+            (ordinaryUnarmed ? !rig.unarmedWristCalibrationValid[0] : !rig.wristCalibrationValid[0]);
+        if (leftNeedsBasis && rig.boneCount == 67 && rig.leftWrist == 19 &&
+            parents[24] == 19 && parents[28] == 19 && parents[32] == 19 && parents[36] == 19) {
+            const std::array<Vec3,4> knuckles{original[24].position, original[28].position,
+                original[32].position, original[36].position};
+            const auto basis = BuildLeftWristBasis(originalMatrices[19].values, knuckles);
+            bool stored = false;
+            if (basis.valid) {
+                AcquireSRWLockExclusive(&m_rigLock);
+                if (m_rig && m_rig->component == rig.component &&
+                    m_rig->skeletalMesh == rig.skeletalMesh && m_rig->componentPose == rig.componentPose) {
+                    if (ordinaryUnarmed) {
+                        m_rig->unarmedWristCalibration[0] = basis.correction;
+                        m_rig->unarmedWristCalibrationValid[0] = true;
+                    } else {
+                        m_rig->wristCalibration[0] = basis.correction;
+                        m_rig->wristCalibrationValid[0] = true;
+                    }
+                    stored = true;
+                }
+                ReleaseSRWLockExclusive(&m_rigLock);
+            }
+            if (stored) {
+                wristCalibration = basis.correction;
+                if (ordinaryUnarmed) {
+                    rig.unarmedWristCalibration[0] = basis.correction;
+                    rig.unarmedWristCalibrationValid[0] = true;
+                } else {
+                    rig.wristCalibration[0] = basis.correction;
+                    rig.wristCalibrationValid[0] = true;
+                }
+                Log("[ArmIK] Left wrist anatomical basis captured: unarmed=%d component=%p correction=(%.6g,%.6g,%.6g,%.6g); startup controller pose unused, pixels unverified",
+                    ordinaryUnarmed, reinterpret_cast<void*>(rig.component),
+                    basis.correction.x, basis.correction.y, basis.correction.z, basis.correction.w);
+            }
+        }
+        // LEFT_WRIST_BASIS_END
         if (ordinaryUnarmed && !rig.unarmedWristCalibrationValid[hand]) {
             wristCalibration = QuatMultiply(targetRotation.conjugate(),
                 original[wrist].rotation).normalized();
@@ -3312,6 +3516,84 @@ bool ArmIKSystem::Apply(uint64_t renderGeneration, uint64_t targetGeneration,
             (leftSolved && descendant(rig.leftShoulder));
     };
 
+    // NATURAL_GRIP_BEGIN: only confirmed held-grenade finger descendants. The
+    // arm/wrist solve above is unchanged. Solved fingers enter the existing
+    // eye-zero palette cache, so replays never accumulate curls or resample a
+    // different object size/contact state between eyes.
+    bool naturalGripApplied = false;
+    uint32_t naturalNeutralMask = 0;
+    Vec3 naturalGripCenterOffset;
+    input::GrenadeGripGeometry gripGeometry;
+    natural_grip::Input grip;
+    natural_grip::Diagnostic gripDiagnostic;
+    gripDiagnostic.reason=natural_grip::RejectReason::UnsupportedSchema;
+    uint64_t gripStartedMs = 0;
+    const bool heldShape = identity.pawnValid && input::ReadHeldGrenadeGripGeometry(identity.controller, identity.pawn,
+        identity.weapon, gripGeometry);
+    bool fingerSchema = leftSolved && !targets.componentSpace && targets.trackingFrame.valid &&
+        rig.boneCount == 67 && rig.leftWrist == 19 && rig.rightWrist == 44;
+    for (int finger=0;finger<5 && fingerSchema;++finger) {
+        const int base=20+finger*4;
+        fingerSchema = parents[base] == 19;
+        for (int joint=1;joint<4 && fingerSchema;++joint)
+            fingerSchema = parents[base+joint] == base+joint-1;
+    }
+    if (heldShape && fingerSchema) {
+        const uint64_t now=GetTickCount64();
+        gripStartedMs=rig.gripToken==gripGeometry.token && rig.gripStartedMs && now>=rig.gripStartedMs
+            ? rig.gripStartedMs : now;
+        grip.unitsPerMeter=targets.trackingFrame.scale;
+        grip.closure=std::clamp(static_cast<float>(now-gripStartedMs)/120.f,0.f,1.f);
+        grip.halfExtents={gripGeometry.halfExtents[0],gripGeometry.halfExtents[1],gripGeometry.halfExtents[2]};
+        grip.measuredNeutralOpening=gripGeometry.valid==2;
+        grip.objectAxes={RotateByQuat(targets.rotation[0],{1,0,0}),
+                         RotateByQuat(targets.rotation[0],{0,1,0}),
+                         RotateByQuat(targets.rotation[0],{0,0,1})};
+        grip.visibleOffset=grip.objectAxes[0]*(.04f*grip.unitsPerMeter);
+        const Vec3 wristWorld=TransformPosePoint(localToWorld,solved[19].position);
+        Vec3 palmTravel, visibleCenter=targets.position[0]+grip.visibleOffset;
+        if (input::BuildGrenadePalmTravel(wristWorld,
+                TransformPosePoint(localToWorld,solved[24].position),
+                TransformPosePoint(localToWorld,solved[36].position),grip.unitsPerMeter,palmTravel)) {
+            Vec3 adjusted;
+            if (input::AdjustGrenadePositionAlongPalm(visibleCenter,targets.position[0],palmTravel,grip.unitsPerMeter,adjusted))
+                grip.visibleOffset=adjusted-targets.position[0];
+        }
+        const Quat componentWorld=MatrixRotation(localToWorld);
+        for (int finger=0;finger<5;++finger) for (int joint=0;joint<4;++joint) {
+            const int bone=20+finger*4+joint;
+            grip.fingers[finger][joint]={TransformPosePoint(localToWorld,solved[bone].position)-wristWorld,
+                QuatMultiply(componentWorld,solved[bone].rotation).normalized()};
+        }
+        const auto fit=natural_grip::Solve(grip);
+        naturalNeutralMask=fit.neutralFingerMask;
+        gripDiagnostic=fit.diagnostic;
+        if (fit.valid) {
+            std::array<BoneTransform,20> fitted;
+            bool valid=true;
+            for (int finger=0;finger<5;++finger) for (int joint=0;joint<4;++joint) {
+                const int index=finger*4+joint;
+                const auto& pose=fit.fingers[finger][joint];
+                valid = InversePosePoint(localToWorld,wristWorld+pose.position,fitted[index].position) && valid;
+                fitted[index].rotation=QuatMultiply(componentWorld.conjugate(),pose.rotation).normalized();
+            }
+            if (valid) {
+                for (int index=0;index<20;++index) solved[20+index]=fitted[index];
+                naturalGripApplied=true;
+                naturalGripCenterOffset=fit.centerOffset;
+            } else {
+                gripDiagnostic.reason=natural_grip::RejectReason::ComponentInverse;
+            }
+        }
+    }
+    const uint64_t gripDiagnosticNow=GetTickCount64();
+    const int gripDiagnosticCode=static_cast<int>(gripDiagnostic.reason);
+    // First pickup, then bounded transitions (250 ms) or failed-fit heartbeat
+    // (2 s). Unlike the old one-shot message, a later success is observable.
+    const bool reportGrip=heldShape && natural_grip::ShouldReport(gripGeometry.token,rig.gripToken,
+        gripDiagnosticNow,rig.gripDiagnosticMs,gripDiagnosticCode,rig.gripDiagnosticCode,naturalGripApplied);
+    const bool captureGripInput=reportGrip && fingerSchema && rig.gripInputToken!=gripGeometry.token;
+    // NATURAL_GRIP_END
     const input::PlayerIdentitySnapshot finalIdentity =
         input::WeaponAimSystem::Instance().GetPlayerIdentity();
     AcquireSRWLockExclusive(&m_rigLock);
@@ -3358,6 +3640,43 @@ bool ArmIKSystem::Apply(uint64_t renderGeneration, uint64_t targetGeneration,
     }
     m_rig->solvedGeneration = renderGeneration;
     m_rig->cachedPoseGeneration = renderGeneration;
+    m_rig->cachedTargetGeneration = targetGeneration;
+    m_rig->cachedGripApplied = naturalGripApplied;
+    m_rig->cachedGripCenterOffset = naturalGripCenterOffset;
+    m_rig->gripAnchor={}; // A failed new solve must not retain a previous successful anchor.
+    m_rig->cachedGripClosure=naturalGripApplied ? grip.closure : -1.f;
+    if(naturalGripApplied && gripGeometry.valid==2) {
+        const input::GrenadeGripAnchorKey key{identity.controller,identity.pawn,identity.weapon,
+            rig.component,rig.skeletalMesh,rig.componentPose,gripGeometry.token};
+        input::CaptureGrenadeGripAnchor(key,naturalGripCenterOffset,targets.rotation[0],
+            targets.trackingFrame.scale,GetTickCount64(),m_rig->gripAnchor);
+    }
+    m_rig->gripToken = heldShape ? gripGeometry.token : 0;
+    m_rig->gripStartedMs = gripStartedMs;
+    if (!heldShape) {
+        m_rig->gripDiagnosticCode=-1;
+        m_rig->gripDiagnosticMs=0;
+        m_rig->gripInputToken=0;
+    } else if (reportGrip) {
+        m_rig->gripDiagnosticCode=gripDiagnosticCode;
+        m_rig->gripDiagnosticMs=gripDiagnosticNow;
+    }
+    if (captureGripInput) m_rig->gripInputToken=gripGeometry.token;
+    // This is the same 67-bone first-person layout used by the existing finger
+    // drive. Only retain a RELATIVE direction/length, not an absolute palm frame.
+    // Unsupported geometry keeps the known-visible position in the getter.
+    m_rig->grenadeTravelValid = leftSolved && !targets.componentSpace &&
+        targets.trackingFrame.valid && rig.boneCount == 67 && rig.leftWrist == 19 &&
+        parents[24] == 19 && parents[36] == 19 &&
+        input::BuildGrenadePalmTravel(
+            TransformPosePoint(localToWorld, solved[19].position),
+            TransformPosePoint(localToWorld, solved[24].position),
+            TransformPosePoint(localToWorld, solved[36].position), targets.trackingFrame.scale,
+            m_rig->grenadePalmTravel);
+    if (!rig.cachedLocalToWorldValid && rig.boneCount > 36)
+        Log("[ArmIK] Grenade translation schema: valid=%d bones=%d leftWrist=%d knuckleParents=%d/%d travel=(%.3f,%.3f,%.3f); original rotation/fingers preserved",
+            m_rig->grenadeTravelValid, rig.boneCount, rig.leftWrist, parents[24], parents[36],
+            m_rig->grenadePalmTravel.x, m_rig->grenadePalmTravel.y, m_rig->grenadePalmTravel.z);
     memcpy(m_rig->cachedLocalToWorld, localToWorld,
            sizeof(m_rig->cachedLocalToWorld));
     m_rig->cachedLocalToWorldValid = true;
@@ -3366,6 +3685,31 @@ bool ArmIKSystem::Apply(uint64_t renderGeneration, uint64_t targetGeneration,
         m_rig->backupValid = false;
     }
     ReleaseSRWLockExclusive(&m_rigLock);
+    // Report only after a successful palette/cache commit. Input is wrist-
+    // relative, sufficient for an offline replay without new live memory reads.
+    if (reportGrip) {
+        Log("[NaturalGrip] Committed-pair fit: token=%llu pair=%llu schema=%d applied=%d reason=%s finger=%d joint=%d value=%.9g min=%.9g max=%.9g scale=%.9g closure=%.9g halfExtents=(%.9g,%.9g,%.9g) proposed=(%.9g,%.9g,%.9g) overrideCenter=(%.9g,%.9g,%.9g) geometryKind=%u neutralMask=%u; bounds approximate, NOT mesh contact",
+            gripGeometry.token,renderGeneration,fingerSchema,naturalGripApplied,
+            natural_grip::ReasonName(gripDiagnostic.reason),gripDiagnostic.finger,gripDiagnostic.joint,
+            gripDiagnostic.value,gripDiagnostic.minimum,gripDiagnostic.maximum,grip.unitsPerMeter,grip.closure,
+            gripGeometry.halfExtents[0],gripGeometry.halfExtents[1],gripGeometry.halfExtents[2],
+            gripDiagnostic.proposedCenter.x,gripDiagnostic.proposedCenter.y,gripDiagnostic.proposedCenter.z,
+            naturalGripCenterOffset.x,naturalGripCenterOffset.y,naturalGripCenterOffset.z,
+            gripGeometry.valid,naturalNeutralMask);
+        if (captureGripInput) {
+            Log("[NaturalGripInput] token=%llu pair=%llu visible=(%.9g,%.9g,%.9g) axes=(%.9g,%.9g,%.9g;%.9g,%.9g,%.9g;%.9g,%.9g,%.9g)",
+                gripGeometry.token,renderGeneration,grip.visibleOffset.x,grip.visibleOffset.y,grip.visibleOffset.z,
+                grip.objectAxes[0].x,grip.objectAxes[0].y,grip.objectAxes[0].z,
+                grip.objectAxes[1].x,grip.objectAxes[1].y,grip.objectAxes[1].z,
+                grip.objectAxes[2].x,grip.objectAxes[2].y,grip.objectAxes[2].z);
+            for (int finger=0;finger<5;++finger) for (int joint=0;joint<4;++joint) {
+                const auto& value=grip.fingers[finger][joint];
+                Log("[NaturalGripInput] token=%llu pair=%llu finger=%d joint=%d position=(%.9g,%.9g,%.9g) rotation=(%.9g,%.9g,%.9g,%.9g)",
+                    gripGeometry.token,renderGeneration,finger,joint,value.position.x,value.position.y,value.position.z,
+                    value.rotation.x,value.rotation.y,value.rotation.z,value.rotation.w);
+            }
+        }
+    }
     return true;
 }
 

@@ -1,0 +1,9 @@
+[project]
+name = "bl1_physical_grenades"
+version = "0.4.3"
+description = "Experimental 0.4.3: manual-only reload guards paired with native launcher geometry recovery. No vanilla fallback; held grenade depth and 3x throws unchanged. Not headset-verified."
+
+[tool.sdkmod]
+name = "VR - Granadas físicas (lanzamiento con LT)"
+supported_games = ["BL1E"]
+coop_support = "HostOnly"

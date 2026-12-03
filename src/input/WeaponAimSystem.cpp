@@ -1,4 +1,5 @@
 #include "WeaponAimSystem.hpp"
+#include "ManualReloadBinding.hpp"
 
 #include "../camera/UE3Scanner.hpp"
 #include "../camera/CameraHook.hpp"
@@ -72,11 +73,35 @@ using ReloadRequestFn = void(__fastcall*)(void*, void*, void*);
 static ReloadRequestFn s_originalReloadRequest = nullptr;
 
 static void __fastcall HookedReloadRequest(void* object, void* frame, void* result) {
-    // Manual shotgun reload: auto-reload while firing is denied; the physical
-    // sequence owns the reload and refills the clip directly.
-    if (config::Get().manual_reload_shotgun &&
-        WeaponAimSystem::Instance().IsManualReloadWeapon()) {
-        if (result) *reinterpret_cast<uint8_t*>(result) = 0;
+    // ONLY the validated zero-input native Boolean predicate is intercepted.
+    // BL1E's pack(4) FFrame::Code is +0x24 (SDK bl1e/bl2 offsets.h).
+    // Consume its zero-argument terminator, never arbitrary VM arguments.
+    if (WeaponAimSystem::Instance().ShouldSuppressVanillaReload(reinterpret_cast<uintptr_t>(object))) {
+        bool frameOk = frame == nullptr;
+        if (frame) {
+            uintptr_t code = 0;
+            SIZE_T transferred = 0;
+            const uintptr_t codeSlot = reinterpret_cast<uintptr_t>(frame) + 0x24;
+            if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(codeSlot),
+                    &code, sizeof(code), &transferred) && transferred == sizeof(code)) {
+                frameOk = code == 0;
+                uint8_t token = 0;
+                if (code >= 0x10000 && ReadProcessMemory(GetCurrentProcess(),
+                        reinterpret_cast<void*>(code), &token, sizeof(token), &transferred) &&
+                    transferred == sizeof(token) && token == 0x16) {
+                    ++code;
+                    frameOk = WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(codeSlot),
+                        &code, sizeof(code), &transferred) && transferred == sizeof(code);
+                }
+            }
+        }
+        const uint32_t blocked = 0; // Reflected BoolProperty/ParamsSize are FOUR bytes.
+        SIZE_T written = 0;
+        const bool resultOk = !result || (WriteProcessMemory(GetCurrentProcess(), result,
+            &blocked, sizeof(blocked), &written) && written == sizeof(blocked));
+        static std::atomic<bool> faultLogged{false};
+        if ((!frameOk || !resultOk) && !faultLogged.exchange(true, std::memory_order_relaxed))
+            Log("[ReloadHook] Local predicate blocked, but VM frame/result unavailable; no vanilla fallback; runtime coverage unverified");
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed))
             Log("[ReloadHook] ShouldAutoReloadWhileFiring blocked (manual reload)");
@@ -3600,6 +3625,28 @@ static int FindMagBoneIndex(uintptr_t mesh, char* foundName, size_t foundNameSiz
 static int FindBoneWithKeyword(uintptr_t mesh, const char* keyword, char* foundName,
                                size_t foundNameSize);
 
+bool WeaponAimSystem::IsManualReloadWeapon() const {
+    return m_weaponIdentityValid.load(std::memory_order_acquire) &&
+        m_localWeapon.load(std::memory_order_acquire)>=0x10000;
+}
+
+bool WeaponAimSystem::IsPhysicalReloadReady() const {
+    if (!m_weaponIdentityValid.load(std::memory_order_acquire) ||
+        (IsEquippedWeaponLauncher() && !IsLauncherReloadGuardReady())) return false;
+    AcquireSRWLockShared(&m_reloadMetadataLock);
+    const bool ready=ManualReloadPoseAvailable(m_reloadReadiness,
+        m_localWeapon.load(std::memory_order_acquire),m_lastWeaponMesh.load(std::memory_order_relaxed),
+        m_clipBoneIndex.load(std::memory_order_relaxed),m_weaponBoneCount.load(std::memory_order_relaxed),GetTickCount64());
+    ReleaseSRWLockShared(&m_reloadMetadataLock);
+    return ready;
+}
+
+void WeaponAimSystem::SetManualReloadReadiness(const ManualReloadReadiness& state) {
+    AcquireSRWLockExclusive(&m_reloadMetadataLock);
+    m_reloadReadiness=state;
+    ReleaseSRWLockExclusive(&m_reloadMetadataLock);
+}
+
 bool WeaponAimSystem::GetMagazineBoneBinding(uintptr_t& mesh, int32_t& bone,
                                              int32_t& count) const {
     AcquireSRWLockShared(&m_reloadMetadataLock);
@@ -3617,15 +3664,19 @@ void WeaponAimSystem::NoteEquippedWeaponMesh(uintptr_t weapon, uintptr_t skeleta
         AcquireSRWLockExclusive(&m_reloadMetadataLock);
         const uintptr_t lastMesh = m_lastWeaponMesh.load(std::memory_order_acquire);
         const int32_t currentIndex = m_clipBoneIndex.load(std::memory_order_acquire);
+        const uint64_t nowMs = GetTickCount64();
         // Retry while the lookup has never completed (-1); a scanned mesh
         // without a mag bone (-2) is remembered and not rescanned.
-        if (lastMesh != skeletalMesh || currentIndex == -1) {
-            const bool vanillaOnly =
-                WeaponNameContainsNoCase(meshName, "launcher") ||
-                WeaponNameContainsNoCase(meshName, "rocket");
+        if (lastMesh != skeletalMesh || ManualReloadRetryDue(currentIndex, nowMs, m_reloadScanRetryAfterMs)) {
+            if (lastMesh != skeletalMesh) {
+                m_clipBoneIndex.store(-1, std::memory_order_release);
+                m_weaponBoneCount.store(-1, std::memory_order_release);
+            }
             m_equippedWeaponRevolver.store(
                 WeaponNameContainsNoCase(meshName, "revolver"),
                 std::memory_order_release);
+            m_equippedWeaponLauncher.store(WeaponNameContainsNoCase(meshName, "launcher") ||
+                WeaponNameContainsNoCase(meshName, "rocket"), std::memory_order_release);
             char hammerName[128] = {};
             const int hammerIndex = FindBoneWithKeyword(skeletalMesh, "hammer",
                                                         hammerName,
@@ -3634,31 +3685,22 @@ void WeaponAimSystem::NoteEquippedWeaponMesh(uintptr_t weapon, uintptr_t skeleta
             if (hammerIndex >= 0)
                 Log("[WeaponAim] Manual reload hammer: mesh=%s bone=%s index=%d",
                     meshName, hammerName, hammerIndex);
-            if (vanillaOnly) {
-                m_lastWeaponMesh.store(skeletalMesh, std::memory_order_release);
-                m_clipBoneIndex.store(-2, std::memory_order_release);
-                Log("[WeaponAim] Manual reload bone: mesh=%s excluded (vanilla)",
-                    meshName);
-            } else {
-                char magBone[128] = {};
-                int validatedCount = -1;
-                const int magIndex = FindMagBoneIndex(skeletalMesh, magBone,
-                                                      sizeof(magBone),
-                                                      &validatedCount);
-                if (validatedCount > 0)
-                    m_weaponBoneCount.store(validatedCount,
-                                            std::memory_order_release);
-                if (magIndex >= 0) {
-                    m_lastWeaponMesh.store(skeletalMesh, std::memory_order_release);
-                    m_clipBoneIndex.store(magIndex, std::memory_order_release);
-                    Log("[WeaponAim] Manual reload bone: mesh=%s mag=%s index=%d",
-                        meshName, magBone, magIndex);
-                } else if (lastMesh != skeletalMesh) {
-                    m_lastWeaponMesh.store(skeletalMesh, std::memory_order_release);
-                    m_clipBoneIndex.store(-2, std::memory_order_release);
-                    Log("[WeaponAim] Manual reload bone: mesh=%s mag=none", meshName);
-                }
-            }
+            char magBone[128] = {};
+            int validatedCount = -1;
+            const int magIndex = FindMagBoneIndex(skeletalMesh, magBone,
+                                                  sizeof(magBone), &validatedCount);
+            const int cachedIndex = ManualReloadScanCacheIndex(magIndex, validatedCount);
+            m_reloadScanRetryAfterMs = cachedIndex == -1 ? nowMs + 500 : 0;
+            m_lastWeaponMesh.store(skeletalMesh, std::memory_order_release);
+            m_weaponBoneCount.store(validatedCount, std::memory_order_release);
+            m_clipBoneIndex.store(cachedIndex, std::memory_order_release);
+            if (cachedIndex >= 0)
+                Log("[WeaponAim] Manual reload bone: mesh=%s mag=%s index=%d count=%d (all families)",
+                    meshName, magBone, cachedIndex, validatedCount);
+            else if (cachedIndex == -2)
+                Log("[WeaponAim] Manual reload bone: mesh=%s mag=none; native reload retained", meshName);
+            else if (lastMesh != skeletalMesh)
+                Log("[WeaponAim] Manual reload bone: mesh=%s scan pending; retry when metadata is ready", meshName);
         }
     }
     if (skeletalMesh >= 0x10000) ReleaseSRWLockExclusive(&m_reloadMetadataLock);
@@ -3732,8 +3774,8 @@ void WeaponAimSystem::DumpWeaponBonesOnce() {
     s_weaponBonesDumpedMesh.store(mesh, std::memory_order_release);
 }
 
-// Locate the magazine bone of a weapon mesh by name so every weapon family
-// gets the physical reload: first bone containing "clip", "mag" or "loader".
+// Locate a reload piece without excluding weapon families. Legacy bindings
+// retain their priority; explicit ammo/drum/battery aliases are fallbacks only.
 static int FindBoneWithKeyword(uintptr_t mesh, const char* keyword, char* foundName,
                                size_t foundNameSize) {
     if (foundName && foundNameSize) foundName[0] = '\0';
@@ -3829,39 +3871,25 @@ static int FindMagBoneIndex(uintptr_t mesh, char* foundName, size_t foundNameSiz
             }
             if (printable < checked) continue;
             if (outCount) *outCount = candidate.count;
-            for (int pass = 0; pass < 2; ++pass) {
-                const bool cylinders = pass == 1;
-                for (int index = 0; index < candidate.count; ++index) {
-                    int32_t nameIndex = -1;
-                    if (!ReadMem(candidate.data + static_cast<uint64_t>(index) * stride,
-                                 &nameIndex, sizeof(nameIndex))) break;
-                    char boneName[128] = {};
-                    if (!ReadName(globals, names, nameIndex, boneName,
-                                  sizeof(boneName)) || !boneName[0])
-                        continue;
-                    char lower[128] = {};
-                    size_t length = strlen(boneName);
-                    if (length >= sizeof(lower)) length = sizeof(lower) - 1;
-                    for (size_t i = 0; i < length; ++i) {
-                        char ch = boneName[i];
-                        if (ch >= 'A' && ch <= 'Z')
-                            ch = static_cast<char>(ch - 'A' + 'a');
-                        lower[i] = ch;
-                    }
-                    bool match = strstr(lower, "clip") || strstr(lower, "mag") ||
-                        strstr(lower, "loader");
-                    if (!match && cylinders) match = strstr(lower, "cyl");
-                    if (match) {
-                        if (foundName && foundNameSize) {
-                            strncpy_s(foundName, foundNameSize, boneName, _TRUNCATE);
-                        }
-                        return index;
-                    }
+            ManualReloadBoneChoice choice;
+            for (int index = 0; index < candidate.count; ++index) {
+                int32_t nameIndex = -1;
+                char boneName[128] = {};
+                if (!ReadMem(candidate.data + static_cast<uint64_t>(index) * stride,
+                             &nameIndex, sizeof(nameIndex)) ||
+                    !ReadName(globals, names, nameIndex, boneName, sizeof(boneName)) || !boneName[0]) {
+                    if (outCount) *outCount = -1; // Incomplete scan, not an unsupported mesh.
+                    return -1;
+                }
+                if (choice.Consider(boneName, index)) {
+                    if (foundName && foundNameSize)
+                        strncpy_s(foundName, foundNameSize, boneName, _TRUNCATE);
+                    if (choice.priority == 0) break; // First legacy match, as before.
                 }
             }
             // The first validated array is the real skeleton: if it has no mag
             // bone the weapon genuinely lacks one.
-            return -1;
+            return choice.index;
         }
     }
     return -1;
@@ -3875,78 +3903,159 @@ void WeaponAimSystem::DumpHandsBonesOnce(uintptr_t mesh) {
 }
 
 void WeaponAimSystem::InstallReloadBlocker() {
+    // Attempted now means successfully ENABLED, not merely tried once.
     if (m_reloadBlockerAttempted.load(std::memory_order_acquire)) return;
+    const uint64_t now = GetTickCount64();
+    if (now < m_reloadBlockerRetryAfterMs.load(std::memory_order_acquire)) return;
+    bool idle = false;
+    if (!m_reloadBlockerBusy.compare_exchange_strong(idle, true, std::memory_order_acq_rel)) return;
+    struct ReleaseBusy {
+        std::atomic<bool>& busy;
+        ~ReleaseBusy() { busy.store(false, std::memory_order_release); }
+    } releaseBusy{m_reloadBlockerBusy};
+    if (m_reloadBlockerAttempted.load(std::memory_order_acquire) ||
+        now < m_reloadBlockerRetryAfterMs.load(std::memory_order_acquire)) return;
+    m_reloadBlockerRetryAfterMs.store(now + 5000, std::memory_order_release);
+    static std::atomic<uint32_t> lastFailure{0};
+    const auto report = [&](uint32_t reason, const char* message, MH_STATUS status = MH_OK) {
+        if (lastFailure.exchange(reason, std::memory_order_relaxed) != reason)
+            Log("[ReloadHook] %s (%s); retry throttled, coverage incomplete", message, MH_StatusToString(status));
+    };
+    // Nonzero while not installed means OUR previous enable-failure cleanup
+    // failed. Never remove a target on MH_ERROR_ALREADY_CREATED/foreign failure.
+    if (m_reloadBlockerTarget) {
+        const MH_STATUS removeStatus = MH_RemoveHook(reinterpret_cast<void*>(m_reloadBlockerTarget));
+        if (removeStatus != MH_OK && removeStatus != MH_ERROR_NOT_CREATED) {
+            report(1, "Owned failed-attempt cleanup pending", removeStatus);
+            return;
+        }
+        m_reloadBlockerTarget = 0;
+        s_originalReloadRequest = nullptr;
+    }
     const auto globals = camera::GetUE3GlobalsSnapshot();
-    if (!globals.gNamesValid || !globals.gObjectsValid) return;
+    if (!globals.gNamesValid || !globals.gObjectsValid || globals.gObjectNameOffset < 8 ||
+        globals.gObjectClassOffset < 0 || globals.gNameStringOffset < 0) return;
     TArray64 names = {};
     TArray64 objects = {};
     if (!ReadMem(globals.gNamesAddress, &names, sizeof(names)) ||
-        !ReadMem(globals.gObjectsAddress, &objects, sizeof(objects))) return;
-    static const char* candidates[] = {
-        "ShouldAutoReloadWhileFiring", "StartReload", "Reload", "BeginReload",
-        "AttemptReload", "WeaponReload"
-    };
+        !ReadMem(globals.gObjectsAddress, &objects, sizeof(objects)) ||
+        names.data < 0x10000 || names.count <= 0 || names.count > names.capacity || names.capacity > 2000000 ||
+        objects.data < 0x10000 || objects.count <= 0 || objects.count > objects.capacity || objects.capacity > 2000000) {
+        report(2, "Reflection inventory unavailable");
+        return;
+    }
+    uintptr_t weaponClass = 0;
+    uintptr_t package = 0;
     uintptr_t functionObject = 0;
-    char functionName[128] = {};
-    for (int32_t index = 0; index < objects.count && !functionObject; ++index) {
-        uintptr_t object = 0;
-        char className[128] = {};
-        char objectName[128] = {};
-        if (!ReadMem(objects.data + static_cast<uint64_t>(index) * sizeof(uintptr_t),
-                     &object, sizeof(object)) || !object ||
-            !ReadClassName(globals, names, object, className, sizeof(className)) ||
-            strcmp(className, "Function") != 0 ||
-            !ReadObjectName(globals, names, object, objectName,
-                            sizeof(objectName)))
-            continue;
-        char lower[128] = {};
-        size_t length = strlen(objectName);
-        if (length >= sizeof(lower)) length = sizeof(lower) - 1;
-        for (size_t i = 0; i < length; ++i) {
-            char ch = objectName[i];
-            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-            lower[i] = ch;
-        }
-        if (!strstr(lower, "reload")) continue;
-        uintptr_t outer = 0;
-        char outerName[128] = {};
-        if (!ReadMem(object + globals.gObjectNameOffset - 8, &outer,
-                     sizeof(outer)) || !outer)
-            continue;
-        ReadObjectName(globals, names, outer, outerName, sizeof(outerName));
-        bool exactCandidate = false;
-        for (const char* candidate : candidates)
-            if (strcmp(objectName, candidate) == 0) exactCandidate = true;
-        Log("[ReloadHook] candidate fn=%s outer=%s exact=%d", objectName,
-            outerName, exactCandidate);
-        if (exactCandidate && strcmp(outerName, "WillowWeapon") == 0) {
-            functionObject = object;
-            strcpy_s(functionName, objectName);
-        }
-    }
-    if (functionObject < 0x10000) {
-        Log("[ReloadHook] WillowWeapon reload function not found");
+    char packageName[128] = {}, packageType[128] = {};
+    if (!FindUniqueNamedObject(globals, names, objects, "WillowWeapon", "Class", weaponClass) ||
+        !ReadOuter(globals, weaponClass, package) || package < 0x10000 ||
+        !ReadObjectName(globals, names, package, packageName, sizeof(packageName)) ||
+        strcmp(packageName, "WillowGame") != 0 ||
+        !ReadClassName(globals, names, package, packageType, sizeof(packageType)) ||
+        strcmp(packageType, "Package") != 0 ||
+        !FindUniqueOwnedObject(globals, names, objects, "ShouldAutoReloadWhileFiring",
+                               "Function", weaponClass, functionObject)) {
+        report(3, "Unique WillowGame.WillowWeapon.ShouldAutoReloadWhileFiring unavailable");
         return;
     }
+    uintptr_t packageOuter = 0;
+    if (!ReadOuter(globals, package, packageOuter) || packageOuter != 0) {
+        report(3, "Reload predicate package is not the root WillowGame package");
+        return;
+    }
+    for (uintptr_t object : {package, weaponClass, functionObject}) {
+        int32_t number = -1;
+        if (!ReadMem(object + globals.gObjectNameOffset + sizeof(int32_t), &number, sizeof(number)) || number != 0) {
+            report(3, "Reload predicate metadata has a numbered rather than exact name");
+            return;
+        }
+    }
+    // BL1E reflection layout: UStruct::Children +0x80, UField::Next +0x60;
+    // UFunction NumParams +0xE1 includes the return. Zero INPUTS means exactly
+    // one child: ReturnValue, scalar BoolProperty, CPF_Parm|OutParm|ReturnParm.
+    uintptr_t child = 0, childOwner = 0, next = 0, propertyLink = 0, propertyNext = 0;
+    uint32_t flags = 0, propertyFlags = 0, boolMask = 0;
+    uint8_t numParams = 0;
+    uint16_t parameterSize = 0, returnOffset = 0;
+    int32_t offset = -1, elementSize = 0, childNumber = -1;
+    char childName[128] = {}, childType[128] = {};
+    if (!ReadMem(functionObject + 0xD0, &flags, sizeof(flags)) || flags != 0x00020400 ||
+        !ReadMem(functionObject + 0xE1, &numParams, sizeof(numParams)) || numParams != 1 ||
+        !ReadMem(functionObject + 0xE4, &returnOffset, sizeof(returnOffset)) || returnOffset != 0 ||
+        !ReadMem(functionObject + 0x80, &child, sizeof(child)) || child < 0x10000 ||
+        !ReadOuter(globals, child, childOwner) || childOwner != functionObject ||
+        !ReadObjectName(globals, names, child, childName, sizeof(childName)) || strcmp(childName, "ReturnValue") != 0 ||
+        !ReadMem(child + globals.gObjectNameOffset + sizeof(int32_t), &childNumber, sizeof(childNumber)) || childNumber != 0 ||
+        !ReadClassName(globals, names, child, childType, sizeof(childType)) || strcmp(childType, "BoolProperty") != 0 ||
+        !ReadMem(child + 0x60, &next, sizeof(next)) || next != 0 ||
+        !ReadPropertyLayout(child, 4, offset, elementSize) || offset != 0 ||
+        !ReadMem(child + 0x70, &propertyFlags, sizeof(propertyFlags)) || propertyFlags != 0x580 ||
+        !ReadMem(functionObject + 0xB0, &propertyLink, sizeof(propertyLink)) || propertyLink != child ||
+        !ReadMem(child + 0x90, &propertyNext, sizeof(propertyNext)) || propertyNext != 0 ||
+        !ReadMem(child + 0xB8, &boolMask, sizeof(boolMask)) || !boolMask || (boolMask & (boolMask - 1)) != 0) {
+        report(4, "Native zero-input Boolean reload predicate schema rejected");
+        return;
+    }
+    const uint64_t moduleBase = m_runtimeModuleBase.load(std::memory_order_acquire);
+    const uint32_t moduleSize = m_runtimeModuleSize.load(std::memory_order_acquire);
     uintptr_t target = 0;
-    if (!ReadMem(functionObject + 0xF0, &target, sizeof(target)) ||
-        target < 0x10000) {
-        Log("[ReloadHook] reload function target unreadable");
+    MEMORY_BASIC_INFORMATION memory = {};
+    unsigned char bytes[16] = {};
+    DWORD64 imageBase = 0;
+    if (moduleBase < 0x10000 || moduleSize < sizeof(bytes) ||
+        !ResolveNativeExecTarget(functionObject, moduleBase, moduleSize, target, parameterSize) ||
+        parameterSize != 4 || target - moduleBase > moduleSize - sizeof(bytes) ||
+        !VirtualQuery(reinterpret_cast<void*>(target), &memory, sizeof(memory)) ||
+        (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || memory.Type != MEM_IMAGE ||
+        reinterpret_cast<uintptr_t>(memory.AllocationBase) != moduleBase ||
+        !ReadMem(target, bytes, sizeof(bytes)) || bytes[0] == 0 || bytes[0] == 0xCC ||
+        bytes[0] == 0xC3 || bytes[0] == 0xC2 || bytes[0] == 0xE9 || bytes[0] == 0xEB ||
+        (bytes[0] == 0xFF && bytes[1] == 0x25)) {
+        report(5, "Reload predicate executable native entry rejected");
         return;
+    }
+    const PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(static_cast<DWORD64>(target), &imageBase, nullptr);
+    if (!entry || imageBase != moduleBase || entry->BeginAddress != target - moduleBase ||
+        entry->EndAddress <= entry->BeginAddress || entry->EndAddress > moduleSize) {
+        report(6, "Reload predicate is not a validated native function start");
+        return;
+    }
+    // A raw code detour also affects aliases. Refuse a shared UFunction entry
+    // rather than intercepting a different VM signature on the local weapon.
+    for (int32_t index = 0; index < objects.count; ++index) {
+        uintptr_t object = 0, otherTarget = 0;
+        char type[128] = {};
+        if (ReadMem(objects.data + static_cast<uint64_t>(index) * sizeof(uintptr_t), &object, sizeof(object)) &&
+            object >= 0x10000 && object != functionObject &&
+            ReadClassName(globals, names, object, type, sizeof(type)) && strcmp(type, "Function") == 0 &&
+            ReadMem(object + 0xF0, &otherTarget, sizeof(otherTarget)) && otherTarget == target) {
+            report(7, "Reload predicate shares its native entry with another UFunction");
+            return;
+        }
     }
     void* original = nullptr;
-    const MH_STATUS status = MH_CreateHook(reinterpret_cast<void*>(target),
+    const MH_STATUS createStatus = MH_CreateHook(reinterpret_cast<void*>(target),
         reinterpret_cast<void*>(&HookedReloadRequest), &original);
-    if (status == MH_OK) {
-        s_originalReloadRequest = reinterpret_cast<ReloadRequestFn>(original);
-        MH_EnableHook(reinterpret_cast<void*>(target));
-        m_reloadBlockerTarget = target;
-        Log("[ReloadHook] blocking vanilla reload: %s target=%p",
-            functionName, reinterpret_cast<void*>(target));
-    } else {
-        Log("[ReloadHook] MH_CreateHook failed: %d", static_cast<int>(status));
+    if (createStatus != MH_OK) {
+        report(8, "Reload predicate hook creation failed", createStatus);
+        return;
+    }
+    m_reloadBlockerTarget = target; // Ownership starts ONLY after MH_OK.
+    s_originalReloadRequest = reinterpret_cast<ReloadRequestFn>(original);
+    const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<void*>(target));
+    if (enableStatus != MH_OK) {
+        const MH_STATUS removeStatus = MH_RemoveHook(reinterpret_cast<void*>(target));
+        if (removeStatus == MH_OK || removeStatus == MH_ERROR_NOT_CREATED) {
+            m_reloadBlockerTarget = 0;
+            s_originalReloadRequest = nullptr;
+        }
+        report(9, "Reload predicate hook enable failed; only owned hook cleanup attempted", enableStatus);
+        return;
     }
     m_reloadBlockerAttempted.store(true, std::memory_order_release);
+    Log("[ReloadHook] Validated ShouldAutoReloadWhileFiring predicate enabled at %p; SDK entry guards complementary, forced-path coverage unverified",
+        reinterpret_cast<void*>(target));
 }
 
 // WillowWeapon class layout (from the [WeaponProps] dump):
@@ -3975,6 +4084,37 @@ bool WeaponAimSystem::RefillEquippedWeaponClip() {
     Log("[ManualReload] Clip refilled directly: %d -> %d (no animation)",
         reloadCnt, clipSize);
     return true;
+}
+
+bool WeaponAimSystem::ShouldSuppressVanillaReload(uintptr_t object) {
+    const auto identity = GetPlayerIdentity();
+    return SuppressLocalVanillaReload(config::Get().manual_reload_shotgun,
+        identity.weaponValid,object,identity.weapon);
+}
+
+bool WeaponAimSystem::ShouldBlockLauncherReload(uintptr_t object) {
+    // Legacy ABI name retained; policy now protects ALL local manual families.
+    return ShouldSuppressVanillaReload(object);
+}
+
+// Data/read-only ABI for official UnrealSDK PRE hooks. No UE invocation here.
+// Policy version, NOT a claim of complete hook coverage or physical readiness.
+extern "C" __declspec(dllexport) int32_t __cdecl BL1VRManualOnlyReloadContract() {
+    return 1;
+}
+extern "C" __declspec(dllexport) int32_t __cdecl BL1VRLauncherReloadHeartbeat(uint64_t weapon, uint32_t ready) {
+    if (ready > 1 || (ready && weapon < 0x10000)) return 0;
+    WeaponAimSystem::Instance().SetLauncherReloadGuardReady(static_cast<uintptr_t>(weapon), ready != 0);
+    return 1;
+}
+extern "C" __declspec(dllexport) int32_t __cdecl BL1VRShouldBlockLauncherReload(uint64_t weapon) {
+    // SDK has independently validated its local caller before querying this
+    // data-only ABI. Unknown native identity must not look like manual mode OFF.
+    // Negative means indeterminate/conservative block for that SDK-local caller;
+    // it is not permission to block arbitrary NPC requests in the native hook.
+    if (config::Get().manual_reload_shotgun && weapon>=0x10000 &&
+            !WeaponAimSystem::Instance().GetPlayerIdentity().weaponValid) return -1;
+    return WeaponAimSystem::Instance().ShouldBlockLauncherReload(static_cast<uintptr_t>(weapon)) ? 1 : 0;
 }
 
 void WeaponAimSystem::DumpWeaponPropertiesOnce() {

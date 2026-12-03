@@ -1,0 +1,116 @@
+#include "input/ManualReloadReadiness.hpp"
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+using namespace bl1gotyvr::input;
+using SIZE_T=size_t;
+static uint64_t now=1000;
+static uint64_t GetTickCount64() {return now;}
+static void* GetCurrentProcess() {return nullptr;}
+static void AcquireSRWLockShared(const int*) {}
+static void ReleaseSRWLockShared(const int*) {}
+template<class... A> static void Log(const char*,A...) {}
+static float world[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+static float bone[16]={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};
+static uintptr_t palette=0x40000;
+static bool ReadProcessMemory(void*,const void* address,void* out,size_t size,size_t* bytes) {
+    const auto at=reinterpret_cast<uintptr_t>(address);
+    if(at==0x200a0 && size==64) std::memcpy(out,world,64);
+    else if(at==0x20330 && size==16) {
+        const struct {uint64_t data;int32_t count,capacity;} array{palette,6,6};
+        std::memcpy(out,&array,16);
+    } else if(at==palette+4*64 && size==64) std::memcpy(out,bone,64);
+    else return false;
+    *bytes=size;return true;
+}
+struct Identity {uintptr_t weapon=0x10000;bool weaponValid=true;};
+struct WeaponAimSystem {
+    Identity identity;
+    ManualReloadReadiness published;
+    bool launcher=true;
+    static WeaponAimSystem& Instance() {static WeaponAimSystem system;return system;}
+    Identity GetPlayerIdentity() {return identity;}
+    bool GetMagazineBoneBinding(uintptr_t& mesh,int& index,int& count) {mesh=0x30000;index=4;count=6;return true;}
+    bool IsEquippedWeaponLauncher() {return launcher;}
+    bool IsLauncherReloadGuardReady() {return true;}
+    void SetManualReloadReadiness(ManualReloadReadiness state) {published=state;}
+};
+struct ShotgunReloadSequencer {
+    enum class Phase {Idle,MagOut,NeedMag,NewMag};
+    uintptr_t weapon=0x10000;
+    Phase phase=Phase::Idle;
+};
+struct InputHook {
+    struct MagazinePoseView {
+        MagazinePoseKey key;
+        int matrixOffset=0;
+        uint64_t poseUpdatedMs=0;
+        float componentMatrix[16]={},boneMatrix[16]={};
+        bool launcher=false;
+        int launcherCapture=0;
+    };
+    struct Runtime {
+        bool receiptReady=true;
+        mutable int physicalReads=0;
+        bool ReadContactPose(int,float (&out)[16],int& capture) const {
+            ++physicalReads;
+            if(!receiptReady) return false;
+            std::memcpy(out,bone,64);capture=1;return true;
+        }
+    } m_launcherMagazine;
+    int m_weaponPoseWriteLock=0;
+    uintptr_t m_renderWeaponIdentity=0x10000,m_renderWeaponComponent=0x20000,m_renderWeaponMesh=0x30000;
+    int m_renderWeaponMatrixOffset=0xa0;
+    uint64_t m_renderWeaponStampUpdatedMs=1000;
+    std::atomic<bool> m_weaponPoseActive{true};
+    ShotgunReloadSequencer m_shotgunReload;
+    ManualReloadReadiness m_reloadReadiness;
+    int LauncherContext(const MagazinePoseView&) const {return 0;}
+    bool ReadMagazinePose(MagazinePoseView&,bool readBone=true,bool nativeLauncher=false) const;
+    void RefreshManualReloadReadiness(bool eligible);
+};
+@@POSE@@
+@@READINESS@@
+static void Check(bool value,const char* text) {if(!value) throw std::runtime_error(text);}
+int main() {
+    try {
+        InputHook input;
+        auto ready=[&]() {return ReloadPoseFresh(WeaponAimSystem::Instance().published,now);};
+        input.m_launcherMagazine.receiptReady=false;
+        input.RefreshManualReloadReadiness(true);
+        Check(!ready(),"idle acquired unavailable/collapsed magazine");
+        input.m_launcherMagazine.receiptReady=true;
+        input.RefreshManualReloadReadiness(true);
+        Check(ready(),"seated acknowledged launcher not available");
+        input.m_shotgunReload.phase=ShotgunReloadSequencer::Phase::MagOut;
+        input.m_launcherMagazine.receiptReady=false;
+        std::memset(bone,0,60);bone[15]=1; // Native animation hides the pair before repaint.
+        const int before=input.m_launcherMagazine.physicalReads;
+        for(int frame=0;frame<120;++frame) {
+            now+=16;input.m_renderWeaponStampUpdatedMs=now;
+            input.RefreshManualReloadReadiness(true);
+            Check(ready(),"native animation receipt reset cancelled an already owned launcher grab");
+            Check(input.m_reloadReadiness.status==ReloadPoseStatus::OwnedSequence,"owned phase lost");
+        }
+        Check(input.m_launcherMagazine.physicalReads==before,"owned logical identity still demands a visual receipt");
+        input.m_shotgunReload.phase=ShotgunReloadSequencer::Phase::Idle;
+        input.RefreshManualReloadReadiness(true);
+        Check(!ready(),"owned bypass leaked into idle acquisition");
+        input.m_shotgunReload.phase=ShotgunReloadSequencer::Phase::MagOut;
+        input.RefreshManualReloadReadiness(true);
+        Check(!ready(),"unknown magazine promoted by phase alone");
+        input.m_launcherMagazine.receiptReady=true;
+        bone[0]=bone[5]=bone[10]=1;
+        input.m_shotgunReload.phase=ShotgunReloadSequencer::Phase::Idle;
+        input.RefreshManualReloadReadiness(true);
+        input.m_shotgunReload.phase=ShotgunReloadSequencer::Phase::MagOut;
+        palette+=0x1000;
+        input.RefreshManualReloadReadiness(true);
+        Check(!ready(),"changed pose palette retained launcher ownership");
+        input.RefreshManualReloadReadiness(false);
+        Check(!ready(),"disabled input retained readiness");
+        std::puts("Actual launcher pose/readiness methods preserve owned phase, not idle availability");
+    } catch(const std::exception& error) {std::fprintf(stderr,"%s\n",error.what());return 1;}
+}

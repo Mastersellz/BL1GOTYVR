@@ -47,7 +47,7 @@ public:
 
 private:
     XRInput() = default;
-    void UpdateControllerStateUnlocked(int hand, XrTime displayTime);
+    void UpdateControllerStateUnlocked(int hand, XrTime displayTime,const XrPosef* stableFromLocal);
 
     XrInstance m_instance = XR_NULL_HANDLE;
     XrSession m_session = XR_NULL_HANDLE;

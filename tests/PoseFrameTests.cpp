@@ -1,4 +1,5 @@
 #include "../src/player/PoseFrame.hpp"
+#include "../src/player/HandPoseDiagnostic.hpp"
 
 #include <array>
 #include <cstdio>
@@ -39,6 +40,28 @@ static void Inverse() {
 }
 
 static void Replay() {
+    // Diagnostic basis comparison must not confuse component-space rotation
+    // compensation or quaternion sign with a real stereo-pose discontinuity.
+    const auto identity = Frame({}, 0.0f, 1.0f);
+    const auto rotated = Frame({}, 0.2f, 1.0f);
+    Check(std::fabs(HandBasisErrorDegrees(identity.data(), identity.data(),
+          rotated.data(), identity.data()) - 0.2f*57.2957795f) < 0.01f, "basis diagnostic missed rotation");
+    for (float yaw : {0.0f, 0.3f, -1.2f}) {
+        const auto cachedFrame = Frame({12, 30, 1}, 0.4f, 0.918f);
+        const auto liveFrame = Frame({22, 30, 1}, yaw, 1.0f);
+        const auto livePose = Frame({}, 0.4f-yaw, 0.918f);
+        Check(HandBasisErrorDegrees(livePose.data(), liveFrame.data(), identity.data(), cachedFrame.data()) < 0.06f,
+              "basis diagnostic falsely reported compensated motion");
+    }
+    HandTraceBudget budget;
+    Check(!budget.Observe(1, 1000, {}, {}), "trace burst triggered on initial identity");
+    Check(!budget.Observe(1, 1001, {}, {0,0,0,-1}), "trace burst triggered on quaternion sign");
+    Check(budget.Observe(1, 1002, {1,0,0}, {}), "trace missed hand motion");
+    Check(budget.Observe(1, 1002, {1,0,0}, {}), "stages in same pair were not selected together");
+    for (uint64_t i = 1003; i <= 1049; ++i)
+        Check(budget.Observe(1, i, {static_cast<float>(i),0,0}, {}), "trace stopped before burst budget");
+    Check(!budget.Observe(1, 1050, {1050,0,0}, {}), "trace exceeded detailed-pair budget");
+    Check(budget.Observe(1, 1200, {1200,0,0}, {}), "trace lost periodic sample");
     // Eye zero's solved palette is frozen in world space while native walking
     // moves/rotates/scales the arms component before eye one and later restamps.
     for (float scale : {0.864f, 0.918f, 1.0f}) {

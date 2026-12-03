@@ -17,9 +17,14 @@ namespace bl1gotyvr { namespace xr {
 static bool ReadSelectedRuntime(wchar_t path[1024], const char*& source) {
     path[0] = L'\0';
     source = "none";
-    if (GetEnvironmentVariableW(L"XR_RUNTIME_JSON", path, 1024) > 0) {
+    const DWORD length = GetEnvironmentVariableW(L"XR_RUNTIME_JSON", path, 1024);
+    if (length > 0 && length < 1024) {
         source = "XR_RUNTIME_JSON";
         return true;
+    }
+    if (length >= 1024) {
+        path[0] = L'\0';
+        return false; // Never classify a truncated or unterminated override.
     }
     DWORD bytes = 1024 * sizeof(wchar_t);
     const LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE,
@@ -182,9 +187,13 @@ void OpenXRContext::MarkEyeRendered(int eye) {
 }
 
 bool OpenXRContext::GetPoseSnapshot(float headPosition[3], float headRotation[4],
-                                    XrView views[2]) const {
+                                    XrView views[2], SteamPoseStamp* steamStamp, XrTime* locatedTime,
+                                    TrackingPoseStamp* trackingStamp) const {
     AcquireSRWLockShared(&m_poseLock);
     const bool valid = m_poseValid && m_viewsValid.load();
+    if (steamStamp) *steamStamp = valid ? m_steamPoseStamp : SteamPoseStamp{};
+    if (locatedTime) *locatedTime = valid ? m_locatedTime : 0;
+    if (trackingStamp) *trackingStamp=valid ? m_trackingPoseStamp : TrackingPoseStamp{};
     if (valid) {
         memcpy(headPosition, m_headPosition, sizeof(m_headPosition));
         memcpy(headRotation, m_headRotation, sizeof(m_headRotation));
@@ -192,6 +201,29 @@ bool OpenXRContext::GetPoseSnapshot(float headPosition[3], float headRotation[4]
         views[1] = m_views[1];
     }
     ReleaseSRWLockShared(&m_poseLock);
+    return valid;
+}
+
+bool OpenXRContext::TrackingPoseToStable(XrTime time,const XrPosef& local,XrPosef& stable) const {
+    if (NeedsRecovery()) return false;
+    AcquireSRWLockShared(&m_trackingSpaceLock);
+    const bool valid=m_stableTracking.ToStable(time,local,stable);
+    ReleaseSRWLockShared(&m_trackingSpaceLock);
+    return valid;
+}
+
+bool OpenXRContext::StableFromLocalAt(XrTime time,XrPosef& stableFromLocal) const {
+    if (NeedsRecovery()) return false;
+    AcquireSRWLockShared(&m_trackingSpaceLock);
+    const bool valid=m_stableTracking.At(time,stableFromLocal);
+    ReleaseSRWLockShared(&m_trackingSpaceLock);
+    return valid;
+}
+
+bool OpenXRContext::LocalFromStableAt(XrTime time,XrPosef& localFromStable) const {
+    XrPosef stableFromLocal;
+    const bool valid=StableFromLocalAt(time,stableFromLocal);
+    if (valid) localFromStable=InverseTrackingPose(stableFromLocal);
     return valid;
 }
 
@@ -236,7 +268,7 @@ bool OpenXRContext::WaitForSwapchainImage(XrSwapchain swapchain, const char* lab
             if (NeedsRecovery()) return false;
             continue;
         }
-        return ObserveFrameResult(label, result);
+        return ObserveFrameResult(label, result) && result == XR_SUCCESS;
     }
     Log("[OpenXR] %s timed out for 2 seconds", label);
     RequestRecovery(label, XR_TIMEOUT_EXPIRED);
@@ -253,6 +285,7 @@ void OpenXRContext::RequestSessionExit() {
 
 bool OpenXRContext::Initialize(ID3D11Device* device, DXGI_FORMAT backbufferFormat) {
     if (m_initialized.load(std::memory_order_acquire)) return true;
+    if (!device) return false;
 
     m_recoveryRequested.store(false, std::memory_order_release);
     m_sessionState.store(XR_SESSION_STATE_UNKNOWN, std::memory_order_release);
@@ -283,6 +316,22 @@ bool OpenXRContext::Initialize(ID3D11Device* device, DXGI_FORMAT backbufferForma
     }
 
     m_initialized.store(true, std::memory_order_release);
+    if (m_isSteamRuntime && ShouldBakeHud()) {
+        Log("[HUDPolicy] SteamVR VDXR-style projection-baked HUD selected: "
+            "width=%.1fdeg distance=%.2fm; frozen Steam render poses/pump unchanged; "
+            "awaiting validated extraction (ForceNoHudLayer=%d)",
+            config::Get().hud_width_degrees, config::Get().hud_distance,
+            config::Get().debug_force_no_hud_layer ? 1 : 0);
+    } else if (m_isSteamRuntime && ShouldSeparateHud()) {
+        Log("[HUDPolicy] SteamVR world-locked HUD selected: LOCAL-space anchor; "
+            "width=%.1fdeg distance=%.2fm; awaiting validated extraction",
+            config::Get().steamvr_hud_width_degrees, config::Get().steamvr_hud_distance);
+    } else if (UsesFinalFrameHud()) {
+        Log("[HUDPolicy] SteamVR final-frame HUD active: native HUD retained; "
+            "pre-HUD capture/extraction and separate/baked HUD disabled; "
+            "reticle unchanged (ForceNoHudLayer=%d)",
+            config::Get().debug_force_no_hud_layer ? 1 : 0);
+    }
     Log("[OpenXR] Initialized successfully (IPD=%.1fmm)", m_ipd * 1000.0f);
     return true;
 }
@@ -298,6 +347,14 @@ void OpenXRContext::Shutdown() {
 
     // Destroy swapchains
     InvalidateHudResources();
+    AcquireSRWLockExclusive(&m_hudLock);
+    m_hudWorldAnchor = {};
+    m_hudPreparedPose = {{0, 0, 0, 1}, {0, 0, 0}};
+    m_hudPreparedWorldLocked = false;
+    m_hudReanchorGeneration.store(0, std::memory_order_release);
+    m_hudConsumedReanchorGeneration = 0;
+    m_hudReferenceChangeTime.store(0, std::memory_order_release);
+    ReleaseSRWLockExclusive(&m_hudLock);
     AcquireSRWLockExclusive(&m_reticleLock);
     DestroyReticleSwapchain();
     ReleaseSRWLockExclusive(&m_reticleLock);
@@ -342,10 +399,17 @@ void OpenXRContext::Shutdown() {
 
     AcquireSRWLockExclusive(&m_poseLock);
     m_frameActive = false;
+    m_frameState = {XR_TYPE_FRAME_STATE};
     m_predictedDisplayTime.store(0, std::memory_order_release);
     m_viewsValid = false;
     m_poseValid = false;
+    m_trackingPoseStamp={};
     m_renderedViewValid[0] = m_renderedViewValid[1] = false;
+    m_steamPoseStamp = {};
+    m_leftEye = {};
+    m_rightEye = {};
+    m_sourceHalfTanX.store(0.0f, std::memory_order_relaxed);
+    m_sourceHalfTanY.store(0.0f, std::memory_order_relaxed);
     memset(m_views, 0, sizeof(m_views));
     memset(m_renderedViews, 0, sizeof(m_renderedViews));
     ReleaseSRWLockExclusive(&m_poseLock);
@@ -377,10 +441,21 @@ bool OpenXRContext::CreateInstance() {
 
     // Enumerate extensions
     uint32_t extCount = 0;
-    xrEnumerateInstanceExtensionProperties(nullptr, 0, &extCount, nullptr);
+    XrResult extensionResult = xrEnumerateInstanceExtensionProperties(
+        nullptr, 0, &extCount, nullptr);
+    if (XR_FAILED(extensionResult)) {
+        CheckResult(extensionResult, "xrEnumerateInstanceExtensionProperties(count)");
+        return false;
+    }
     std::vector<XrExtensionProperties> exts(extCount);
     for (auto& e : exts) e.type = XR_TYPE_EXTENSION_PROPERTIES;
-    xrEnumerateInstanceExtensionProperties(nullptr, extCount, &extCount, exts.data());
+    extensionResult = xrEnumerateInstanceExtensionProperties(
+        nullptr, extCount, &extCount, exts.data());
+    if (XR_FAILED(extensionResult)) {
+        CheckResult(extensionResult, "xrEnumerateInstanceExtensionProperties");
+        return false;
+    }
+    exts.resize(extCount);
 
     bool hasD3D11 = false;
     bool hasRefreshRate = false;
@@ -432,7 +507,9 @@ bool OpenXRContext::CreateInstance() {
         m_isVdxr = strstr(normalized, "vdxr") != nullptr ||
             strstr(normalized, "virtual desktop") != nullptr ||
             strstr(normalized, "virtualdesktop") != nullptr;
-        m_isSteamRuntime = m_isSteamRuntime || strstr(normalized, "steamvr") != nullptr ||
+        // Instance properties describe the runtime actually loaded. A registry
+        // path hint must not force SteamVR's independent pump onto VDXR.
+        m_isSteamRuntime = strstr(normalized, "steamvr") != nullptr ||
             strstr(normalized, "steamxr") != nullptr;
         const bool metaCompatibility =
             strstr(normalized, "meta compatibility mode") != nullptr;
@@ -640,6 +717,10 @@ bool OpenXRContext::CreateSpaces() {
     spaceCI.poseInReferenceSpace = {};
     spaceCI.poseInReferenceSpace.orientation.w = 1.0f;
 
+    AcquireSRWLockExclusive(&m_trackingSpaceLock);
+    m_stableTracking.Reset();
+    ++m_trackingSessionGeneration;
+    ReleaseSRWLockExclusive(&m_trackingSpaceLock);
     XrResult r = xrCreateReferenceSpace(m_session, &spaceCI, &m_stageSpace);
     if (r == XR_SESSION_LOSS_PENDING)
         RequestRecovery("xrCreateReferenceSpace(LOCAL)", r);
@@ -708,11 +789,12 @@ static uint32_t FindSupportedFormat(ID3D11Device* device, const int64_t* support
     for (uint32_t i = 0; i < count; i++) {
         if (supported[i] == (int64_t)DXGI_FORMAT_R16G16B16A16_FLOAT) return i;
     }
-    // Last resort: any compatible family, then the runtime's first format.
+    // Never pick an arbitrary runtime format (it may be depth/integer color,
+    // which our sampled fullscreen-color upload cannot render).
     for (uint32_t i = 0; i < count; i++) {
         if (AreFormatsCompatible(static_cast<DXGI_FORMAT>(supported[i]), desired)) return i;
     }
-    return 0;
+    return UINT32_MAX;
 }
 
 bool OpenXRContext::CreateSwapchains() {
@@ -779,6 +861,10 @@ bool OpenXRContext::CreateSwapchains() {
             i, (uint32_t)fmt, AreFormatsCompatible(fmt, requestedFormat));
     }
     uint32_t formatIdx = FindSupportedFormat(m_device, formats.data(), formatCount, requestedFormat);
+    if (formatIdx == UINT32_MAX) {
+        Log("[OpenXR] ERROR: no supported color swapchain format for the upload path");
+        return false;
+    }
     int64_t selectedFormat = formats[formatIdx];
     m_swapchainFormat = static_cast<DXGI_FORMAT>(selectedFormat);
     Log("[OpenXR] Swapchain format: %u (requested %u, compatible=%d, total=%u)",
@@ -854,35 +940,57 @@ bool OpenXRContext::CreateSwapchains() {
     return true;
 }
 
+bool OpenXRContext::UsesSteamBakedHud() const {
+    return m_isSteamRuntime && config::Get().steamvr_baked_hud;
+}
+
+bool OpenXRContext::UsesWorldLockedHud() const {
+    return m_isSteamRuntime && !UsesSteamBakedHud() && config::Get().steamvr_world_locked_hud;
+}
+
+bool OpenXRContext::UsesFinalFrameHud() const {
+    return m_isSteamRuntime && !ShouldSeparateHud() && !ShouldBakeHud();
+}
+
+void OpenXRContext::RequestHudReanchor() {
+    if (UsesWorldLockedHud()) m_hudReanchorGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
 bool OpenXRContext::CanSubmitHud() const {
     const DXGI_FORMAT format = m_swapchainFormat;
     const bool alphaFormat = format == DXGI_FORMAT_R8G8B8A8_UNORM ||
         format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
         format == DXGI_FORMAT_B8G8R8A8_UNORM ||
         format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    return m_initialized.load(std::memory_order_acquire) && !NeedsRecovery() &&
+    const bool worldLocked = UsesWorldLockedHud();
+    const bool allowSteamHud = !m_isSteamRuntime ||
+        (worldLocked && !config::Get().debug_force_no_hud_layer);
+    return allowSteamHud &&
+        m_initialized.load(std::memory_order_acquire) && !NeedsRecovery() &&
         config::Get().hud_enabled && alphaFormat &&
-        m_viewSpace != XR_NULL_HANDLE &&
+        (worldLocked ? m_stageSpace : m_viewSpace) != XR_NULL_HANDLE &&
         m_systemProperties.graphicsProperties.maxLayerCount >= 2;
 }
 
 bool OpenXRContext::WantsHudCapture() const {
-    return m_initialized.load(std::memory_order_acquire) && !NeedsRecovery() &&
+    // SteamVR can reuse VDXR's baked compositor without a separate layer slot.
+    // Neither this selection nor HUD layout changes rendered-pose ownership.
+    return (!m_isSteamRuntime || UsesSteamBakedHud() || CanSubmitHud()) &&
+        m_initialized.load(std::memory_order_acquire) && !NeedsRecovery() &&
         config::Get().hud_enabled &&
         !config::Get().debug_force_no_hud_layer;
 }
 
 bool OpenXRContext::ShouldSeparateHud() const {
-    // VDXR showed the HUD quad while the pre-HUD projection snapshots were
-    // black. Submit the complete final eye images there; SteamVR keeps the
-    // dedicated VIEW-space HUD layer.
+    // SteamVR can use an independent LOCAL-space HUD; preserve the existing
+    // integrated/baked policy on VDXR/Meta and VIEW-space layer on other runtimes.
     return CanSubmitHud() && !m_integratedHud &&
         !config::Get().debug_force_no_hud_layer;
 }
 
 bool OpenXRContext::ShouldBakeHud() const {
-    return WantsHudCapture() && (m_integratedHud || !CanSubmitHud()) &&
-        !config::Get().debug_force_no_hud_layer;
+    return WantsHudCapture() && (m_integratedHud || UsesSteamBakedHud() ||
+        (!m_isSteamRuntime && !CanSubmitHud()));
 }
 
 void OpenXRContext::DestroyHudSwapchain() {
@@ -913,7 +1021,7 @@ bool OpenXRContext::CreateHudSwapchain(uint32_t width, uint32_t height) {
 
     XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
     createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
-        XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     createInfo.format = static_cast<int64_t>(m_swapchainFormat);
     createInfo.sampleCount = 1;
     createInfo.width = width;
@@ -956,12 +1064,14 @@ bool OpenXRContext::CreateHudSwapchain(uint32_t width, uint32_t height) {
 }
 
 bool OpenXRContext::PrepareHudTexture(ID3D11Texture2D* texture,
-                                      uint64_t pairSerial) {
+                                      uint64_t pairSerial, const XrView* renderedViews,
+                                      XrTime renderedDisplayTime) {
     if (!texture || !pairSerial || !CanSubmitHud() || !m_context) return false;
     const auto& hudConfig = config::Get();
     const float hudOpacity = hudConfig.hud_opacity;
-    const float hudDistance = hudConfig.hud_distance;
-    const float hudWidthDegrees = hudConfig.hud_width_degrees;
+    const bool worldLocked = UsesWorldLockedHud();
+    const float hudDistance = worldLocked ? hudConfig.steamvr_hud_distance : hudConfig.hud_distance;
+    const float hudWidthDegrees = worldLocked ? hudConfig.steamvr_hud_width_degrees : hudConfig.hud_width_degrees;
     const float hudScale = hudConfig.hud_scale;
     const float hudHorizontalOffset = hudConfig.hud_horizontal_offset;
     const float hudVerticalOffset = hudConfig.hud_vertical_offset;
@@ -973,6 +1083,26 @@ bool OpenXRContext::PrepareHudTexture(ID3D11Texture2D* texture,
     AcquireSRWLockExclusive(&m_hudLock);
     m_hudPrepared = false;
     m_hudPreparedPairSerial = 0;
+    WorldHudAnchor candidateAnchor = m_hudWorldAnchor;
+    XrPosef candidatePose = {};
+    const uint64_t anchorGeneration = m_hudReanchorGeneration.load(std::memory_order_acquire);
+    const bool anchorReset = anchorGeneration != m_hudConsumedReanchorGeneration;
+    const XrTime referenceChangeTime = m_hudReferenceChangeTime.load(std::memory_order_acquire);
+    const XrTime poseTime = renderedDisplayTime > 0 ? renderedDisplayTime : GetPredictedDisplayTime();
+    const bool referenceChanged = referenceChangeTime > 0 && poseTime >= referenceChangeTime;
+    if (worldLocked) {
+        if (anchorReset || referenceChanged) candidateAnchor = {};
+        XrView views[2] = {};
+        float position[3] = {}, rotation[4] = {};
+        const XrView* anchorViews = renderedViews;
+        if (!anchorViews && GetPoseSnapshot(position, rotation, views)) anchorViews = views;
+        if (!std::isfinite(hudWidthDegrees) || hudWidthDegrees <= 0 || hudWidthDegrees >= 179 ||
+            !std::isfinite(hudScale) || hudScale <= 0 || !candidateAnchor.Latch(anchorViews) ||
+            !candidateAnchor.Place(hudDistance, hudHorizontalOffset, hudVerticalOffset, candidatePose)) {
+            ReleaseSRWLockExclusive(&m_hudLock);
+            return false; // Keep the complete native HUD in the projection.
+        }
+    }
     if ((m_hud.swapchain == XR_NULL_HANDLE || m_hud.width != sourceDesc.Width ||
          m_hud.height != sourceDesc.Height) &&
         !CreateHudSwapchain(sourceDesc.Width, sourceDesc.Height)) {
@@ -983,7 +1113,8 @@ bool OpenXRContext::PrepareHudTexture(ID3D11Texture2D* texture,
     uint32_t imageIndex = 0;
     XrSwapchainImageAcquireInfo acquireInfo = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XrResult result = xrAcquireSwapchainImage(m_hud.swapchain, &acquireInfo, &imageIndex);
-    if (!ObserveFrameResult("xrAcquireSwapchainImage(HUD)", result)) {
+    if (!ObserveFrameResult("xrAcquireSwapchainImage(HUD)", result) ||
+        result != XR_SUCCESS) {
         ReleaseSRWLockExclusive(&m_hudLock);
         return false;
     }
@@ -1013,6 +1144,21 @@ bool OpenXRContext::PrepareHudTexture(ID3D11Texture2D* texture,
         m_hudPreparedOpacity = hudOpacity;
         m_hudPreparedHorizontalOffset = hudHorizontalOffset;
         m_hudPreparedVerticalOffset = hudVerticalOffset;
+        m_hudPreparedWorldLocked = worldLocked;
+        if (worldLocked) {
+            const bool firstAnchor = !m_hudWorldAnchor.valid;
+            m_hudWorldAnchor = candidateAnchor;
+            m_hudPreparedPose = candidatePose;
+            m_hudConsumedReanchorGeneration = anchorGeneration;
+            if (referenceChanged) {
+                XrTime expected = referenceChangeTime;
+                m_hudReferenceChangeTime.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+            }
+            if (firstAnchor || referenceChanged || anchorReset)
+                Log("[HUD] LOCAL-space anchor ready: position=(%.3f,%.3f,%.3f) width=%.1fdeg distance=%.2fm generation=%llu",
+                    candidatePose.position.x, candidatePose.position.y, candidatePose.position.z,
+                    hudWidthDegrees, hudDistance, static_cast<unsigned long long>(anchorGeneration));
+        }
     }
     ReleaseSRWLockExclusive(&m_hudLock);
     return copied;
@@ -1038,16 +1184,18 @@ bool OpenXRContext::CreateReticleSwapchain() {
         m_swapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
         m_swapchainFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     if (!m_initialized.load(std::memory_order_acquire) ||
-        !m_deviceBound.load(std::memory_order_acquire) || !alphaFormat ||
+        NeedsRecovery() || !m_deviceBound.load(std::memory_order_acquire) || !alphaFormat ||
         !m_context || m_stageSpace == XR_NULL_HANDLE ||
-        m_systemProperties.graphicsProperties.maxLayerCount < 2) {
+        m_systemProperties.graphicsProperties.maxLayerCount <
+            (ShouldSeparateHud() ? 3u : 2u)) {
+        // Reserve the HUD's slot before suppressing the in-eye fallback dot.
         return false;
     }
     if (m_reticle.swapchain != XR_NULL_HANDLE) return true;
 
     XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
     createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
-        XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     createInfo.format = static_cast<int64_t>(m_swapchainFormat);
     createInfo.sampleCount = 1;
     createInfo.width = kReticleSize;
@@ -1115,10 +1263,11 @@ bool OpenXRContext::PaintReticle() {
     XrResult result = xrAcquireSwapchainImage(
         m_reticle.swapchain, &acquireInfo, &imageIndex);
     if (!ObserveFrameResult("xrAcquireSwapchainImage(reticle)", result) ||
-        result != XR_SUCCESS || imageIndex >= m_reticle.images.size()) return false;
+        result != XR_SUCCESS) return false;
     if (!WaitForSwapchainImage(m_reticle.swapchain,
                                "xrWaitSwapchainImage(reticle)")) return false;
-    if (!m_reticle.images[imageIndex].texture) {
+    if (imageIndex >= m_reticle.images.size() || !m_reticle.images[imageIndex].texture) {
+        RequestRecovery("invalid reticle swapchain image", XR_ERROR_RUNTIME_FAILURE);
         XrSwapchainImageReleaseInfo releaseInfo = {
             XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         const XrResult releaseResult = xrReleaseSwapchainImage(
@@ -1245,6 +1394,19 @@ void OpenXRContext::PollEvents() {
             input::XRInput::Instance().LogCurrentInteractionProfiles();
             continue;
         }
+        if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            const auto& changed = *reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+            if (changed.session==m_session && changed.referenceSpaceType==XR_REFERENCE_SPACE_TYPE_LOCAL) {
+                AcquireSRWLockExclusive(&m_trackingSpaceLock);
+                const bool preserved=m_stableTracking.Record(changed.changeTime,changed.poseValid==XR_TRUE,
+                    changed.poseInPreviousSpace);
+                ReleaseSRWLockExclusive(&m_trackingSpaceLock);
+                Log("[WorldCenter] LOCAL origin change: time=%lld poseValid=%d preserved=%d; no world/HUD reanchor",
+                    static_cast<long long>(changed.changeTime),changed.poseValid==XR_TRUE,preserved);
+                if (!preserved) RequestRecovery("LOCAL origin continuity unavailable",XR_ERROR_POSE_INVALID);
+            }
+            continue;
+        }
         if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) continue;
 
         const auto& stateChanged =
@@ -1348,7 +1510,28 @@ bool OpenXRContext::LocateViews() {
     uint32_t viewCount = 0;
 
     XrResult r = xrLocateViews(m_session, &locInfo, &viewState, 2, &viewCount, views);
-    if (!ObserveFrameResult("xrLocateViews", r) || viewCount < 2) return false;
+    if (!ObserveFrameResult("xrLocateViews", r) || r != XR_SUCCESS || viewCount != 2) {
+        AcquireSRWLockExclusive(&m_poseLock);
+        m_poseValid = false;
+        m_viewsValid = false;
+        ReleaseSRWLockExclusive(&m_poseLock);
+        return false;
+    }
+
+    // Convert BOTH eyes before publication. Controls use the same time-indexed
+    // origin, so a runtime recenter cannot separate the world, hands and rays.
+    XrPosef stableFromLocal;
+    const bool originValid=StableFromLocalAt(locInfo.displayTime,stableFromLocal);
+    for (auto& view:views) {
+        XrPosef stable;
+        if (!MapLocatedTrackingPose(originValid ? &stableFromLocal : nullptr,view.pose,stable)) {
+            AcquireSRWLockExclusive(&m_poseLock);
+            m_poseValid=false;m_viewsValid=false;
+            ReleaseSRWLockExclusive(&m_poseLock);
+            return false;
+        }
+        view.pose=stable;
+    }
 
     AcquireSRWLockExclusive(&m_poseLock);
     m_poseValid = (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) &&
@@ -1477,6 +1660,17 @@ bool OpenXRContext::LocateViews() {
         p[3][2] = -(m_farPlane * m_nearPlane / (m_farPlane - m_nearPlane));
     }
 
+    if (m_isSteamRuntime) {
+        LARGE_INTEGER sample;
+        QueryPerformanceCounter(&sample);
+        ++m_steamPoseStamp.generation;
+        m_steamPoseStamp.sampleQpc = sample.QuadPart;
+        m_steamPoseStamp.displayTime = locInfo.displayTime;
+    }
+    m_locatedTime = locInfo.displayTime;
+    m_trackingPoseStamp={m_trackingSessionGeneration.load(std::memory_order_acquire),
+        (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_TRACKED_BIT)!=0 &&
+        (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT)!=0};
     m_viewsValid = true;
     ReleaseSRWLockExclusive(&m_poseLock);
     return true;
@@ -1503,6 +1697,11 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
     bool hudLockHeld = false;
     bool reticleLockHeld = false;
 
+    // Textures/frozen view poses are in stable application coordinates, but
+    // OpenXR layers MUST name the LOCAL coordinates valid at submission time.
+    XrPosef localFromStable=IdentityTrackingPose();
+    if (!LocalFromStableAt(endInfo.displayTime,localFromStable)) submitProjectionLayer=false;
+
     if (submitProjectionLayer && m_viewsValid && ShouldRender()) {
         if (m_theaterAnchored) {
             m_theaterAnchored = false;
@@ -1521,7 +1720,7 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
             }
 
             projViews[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            projViews[i].pose = submittedView.pose;
+            projViews[i].pose = ComposeTrackingPoses(localFromStable,submittedView.pose);
             // The blit centers the asymmetric runtime FOV vertically. Describe
             // those exact rays to the compositor or rotational reprojection
             // makes the world swim with head yaw/pitch/roll.
@@ -1541,17 +1740,15 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
         endInfo.layerCount = 1;
         endInfo.layers = layers;
 
-        const bool reserveReticleLayer = submitReticleLayer && reticlePairSerial;
-        const bool hudFitsWithReticle = !reserveReticleLayer ||
-            m_systemProperties.graphicsProperties.maxLayerCount >= 3;
-        if (submitHudLayer && hudPairSerial && hudFitsWithReticle &&
-            (m_isSteamRuntime || ShouldSeparateHud())) {
+        // HUD removal from the world is only safe if its quad can be sent.
+        // A reticle request must never steal that slot, even if it is stale.
+        if (submitHudLayer && hudPairSerial && ShouldSeparateHud()) {
             AcquireSRWLockShared(&m_hudLock);
             hudLockHeld = true;
             if (m_hudPrepared && m_hudPreparedPairSerial == hudPairSerial &&
                 m_hud.swapchain != XR_NULL_HANDLE) {
                 hudLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-                hudLayer.space = m_viewSpace;
+                hudLayer.space = m_hudPreparedWorldLocked ? m_stageSpace : m_viewSpace;
                 hudLayer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
                 hudLayer.subImage.swapchain = m_hud.swapchain;
                 hudLayer.subImage.imageRect.offset = {0, 0};
@@ -1564,6 +1761,8 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
                     m_hudPreparedHorizontalOffset,
                     m_hudPreparedVerticalOffset,
                     -m_hudPreparedDistance};
+                if (m_hudPreparedWorldLocked)
+                    hudLayer.pose=ComposeTrackingPoses(localFromStable,m_hudPreparedPose);
                 constexpr float kDegreesToRadians = 0.01745329251994329577f;
                 const float baseWidth = 2.0f * m_hudPreparedDistance * tanf(
                     m_hudPreparedWidthDegrees * kDegreesToRadians * 0.5f);
@@ -1575,8 +1774,9 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
                 endInfo.layerCount = 2;
                 static bool loggedHudLayer = false;
                 if (!loggedHudLayer) {
-                    Log("[HUD] VIEW-space quad active: distance=%.2fm width=%.1fdeg "
-                        "scale=%.2f opacity=%.2f",
+                    Log("[HUD] %s-space quad active: distance=%.2fm width=%.1fdeg "
+                         "scale=%.2f opacity=%.2f",
+                        m_hudPreparedWorldLocked ? "LOCAL" : "VIEW",
                         m_hudPreparedDistance, m_hudPreparedWidthDegrees,
                         m_hudPreparedScale, m_hudPreparedOpacity);
                     loggedHudLayer = true;
@@ -1601,7 +1801,7 @@ bool OpenXRContext::EndFrame(bool submitProjectionLayer,
                     static_cast<int32_t>(m_reticle.width),
                     static_cast<int32_t>(m_reticle.height)};
                 reticleLayer.subImage.imageArrayIndex = 0;
-                reticleLayer.pose = m_reticlePose;
+                reticleLayer.pose=ComposeTrackingPoses(localFromStable,m_reticlePose);
                 reticleLayer.size = {m_reticleSize, m_reticleSize};
                 layers[endInfo.layerCount++] =
                     reinterpret_cast<const XrCompositionLayerBaseHeader*>(
@@ -1691,7 +1891,9 @@ bool OpenXRContext::EndFrameTheater(float sourceAspect, float distance,
         static_cast<int32_t>(m_leftEye.submittedWidth),
         static_cast<int32_t>(m_leftEye.submittedHeight)};
     quad.subImage.imageArrayIndex = 0;
-    quad.pose = m_theaterPose;
+    XrPosef localFromStable=IdentityTrackingPose();
+    const bool trackingOriginValid=LocalFromStableAt(m_frameState.predictedDisplayTime,localFromStable);
+    quad.pose=ComposeTrackingPoses(localFromStable,m_theaterPose);
     quad.size = {safeWidth, safeWidth / aspect};
 
     const XrCompositionLayerBaseHeader* layers[] = {
@@ -1699,8 +1901,8 @@ bool OpenXRContext::EndFrameTheater(float sourceAspect, float distance,
     XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = m_frameState.predictedDisplayTime;
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    endInfo.layerCount = ShouldRender() ? 1u : 0u;
-    endInfo.layers = ShouldRender() ? layers : nullptr;
+    endInfo.layerCount = ShouldRender() && trackingOriginValid ? 1u : 0u;
+    endInfo.layers = endInfo.layerCount ? layers : nullptr;
 
     const XrResult result = xrEndFrame(m_session, &endInfo);
     const bool resultObserved = ObserveFrameResult("xrEndFrame(theater)", result);

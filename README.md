@@ -11,6 +11,26 @@ game executable.
 
 ## Current Status
 
+### 0.5.7.6 / physical-interactions SDK 0.4.3
+
+The user confirmed the launcher fix and stable-world centering work in the headset.
+The tested installed source snapshot is `fb264e408903`; see
+[release provenance](docs/releases/0.5.7.6.json). This is user-reported acceptance,
+not exhaustive certification of every runtime or tracking-loss scenario.
+
+- Automatic upright world center from the first tracked gameplay pose, retaining
+  natural **6DoF**. No delayed recenter on weapon availability or vehicle changes.
+- Known OpenXR LOCAL-origin changes are compensated consistently for eyes,
+  hands, aim and composition layers. Manual recenter remains optional.
+- Direct LT manual magazine interactions, same-mag return without refill, and
+  fresh-mag insertion with acknowledged seating before refill.
+- Launcher magazine and handle move together; native idle appearance is preserved.
+- Physical left-hand grenades with the existing 3x throw assistance and host-only
+  authority. No vanilla reload fallback in configured manual mode.
+
+Details: [world centering](docs/stable-world-center-0.5.7.6.md),
+[launcher repair](docs/launcher-native-idle-0.5.7.5.md).
+
 The main gameplay path is working and headset-tested:
 
 - OpenXR output through SteamVR/Steam Link and VDXR/Virtual Desktop
@@ -41,15 +61,18 @@ Dependencies are fetched automatically by CMake:
 
 - OpenXR SDK 1.1.58
 - MinHook 1.3.4
+- Dear ImGui 1.91.8
 
 ## Installation
 
-Copy these files from a Release build beside `BorderlandsGOTY.exe`:
+Close the game manually and back up the current DLL/manifest before installing.
+Copy these files from a matching Release build beside `BorderlandsGOTY.exe`:
 
 ```text
 BorderlandsGOTYEnhanced\Binaries\Win64\
 |- BorderlandsGOTY.exe
 |- BL1GOTYVR.dll
+|- BL1GOTYVR-build-info.json
 |- dxgi.dll
 `- BL1GOTYVRConfig.exe   (optional)
 ```
@@ -57,8 +80,21 @@ BorderlandsGOTYEnhanced\Binaries\Win64\
 The DXGI proxy forwards calls to the real system DXGI library and loads
 `BL1GOTYVR.dll` before the game creates its first graphics factory.
 
-Only one `dxgi.dll` proxy can occupy the game directory. Remove or chain any
-other DXGI proxy before installing the mod. To disable automatic loading,
+The generated `build/build-info.json` is installed as
+`BL1GOTYVR-build-info.json`. Keep it paired with its DLL.
+
+For the default manual reload and physical grenade features, install a compatible
+UnrealSDK/mod manager for BL1 Enhanced and copy
+`experiments/physical_grenades/` to
+`BorderlandsGOTYEnhanced/sdk_mods/bl1_physical_grenades/`. Use the SDK **0.4.3**
+sources from this revision with the matching native DLL; do not mix an older
+module with the manual-only native contract. SDK dependencies such as `mods_base`
+are supplied by the game's SDK/mod-manager installation, not imported by the
+standalone regression tests.
+
+Only one `dxgi.dll` proxy can occupy the game directory. Do not blindly overwrite
+an existing proxy, INI, profiles, captures or other SDK modules. Resolve proxy
+compatibility explicitly and preserve your configuration. To disable automatic loading,
 remove this mod's `dxgi.dll`; the game executable is never patched.
 
 Select and start the desired OpenXR runtime before launching the game. The mod
@@ -100,10 +136,10 @@ button.
 | Left thumbstick | Move |
 | Right thumbstick | Smooth or snap turn |
 | Right trigger | Fire |
-| Left trigger | Two-hand grip on weapon contact, or arm left-hand melee |
+| Left trigger | Contextual weapon/magazine grip or right-hip grenade pickup |
 | A | Jump |
 | B | Close/back (`Escape`) |
-| X | Use/reload game action |
+| X | Contextual use; not manual magazine release/reload |
 | Left grip | Left shoulder action |
 | Right grip | Right shoulder action |
 | Y tap | Cycle weapon |
@@ -113,7 +149,7 @@ button.
 | Left thumbstick in menus/terminals | Navigate up/down |
 | Physical controller swing | Native melee attack |
 | Left menu button | Reserved by the VR runtime |
-| L3 + R3 | Recenter headset and aim reference |
+| L3 + R3, held for 1 second | Optional explicit recenter; not needed for normal startup |
 
 The right controller pose drives weapon direction and the guarded ballistic aim
 override so the VR marker and shot trace remain aligned.
@@ -158,10 +194,26 @@ external dependency checkouts.
 Use a separate build directory so the previous Release binaries remain available:
 
 ```powershell
-cmake -S . -B build-check -A x64 -DBL1GOTYVR_BUILD_CORE_TESTS=ON -DBL1GOTYVR_BUILD_RENDER_TESTS=ON
+cmake -S . -B build-check -A x64 -DBL1GOTYVR_BUILD_CORE_TESTS=ON -DBL1GOTYVR_BUILD_RENDER_TESTS=OFF
 cmake --build build-check --config Release
 ctest --test-dir build-check -C Release --output-on-failure
 ```
+
+The validated configuration runs **95 CTest cases**, **134 SDK simulations** and
+**233 Python tooling tests**. For Python tooling, install the offline dependencies
+and run:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -p "test_*.py"
+python -m unittest discover -s experiments/physical_grenades -p "test_*.py"
+```
+
+The extracted-native-source Python tests also require a compatible `clang++` or
+`g++` compiler (on PATH or selected with `CXX`); they do not launch the game.
+Baselines and fixtures are included in `tests/`, so no local game-working-copy
+folders are required. Set `BL1GOTYVR_BUILD_RENDER_TESTS=ON` separately to enable
+the additional D3D11 WARP tests; these are not included in the 95-case count.
 
 Core tests cover stereo-mode reloads, configuration validation and atomic saves,
 file-write failures, snap/smooth turning and queued yaw safety, and the

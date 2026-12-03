@@ -1,0 +1,40 @@
+# Remove only reviewed data/diagnostic additions before checking the original
+# sequencer and input ownership byte hashes. The full changed files are pinned
+# separately in reload-readiness-review.json / natural-grip-review.json.
+function(normalize_reload_readiness source output)
+    include("${SOURCE_DIR}/tests/NormalizeWorldCenter.cmake")
+    normalize_world_center("src/input/InputHook.cpp" "${source}" source)
+    include("${SOURCE_DIR}/tests/NormalizeLauncherIntegration.cmake")
+    normalize_launcher_integration("${source}" source)
+    foreach(extra IN ITEMS
+            "    m_reloadReadiness={}; // RELOAD_READINESS_RELEASE\n"
+            "    WeaponAimSystem::Instance().SetManualReloadReadiness({}); // RELOAD_READINESS_RELEASE\n"
+            "    view.poseUpdatedMs = updatedMs;\n")
+        string(REPLACE "${extra}" "" source "${source}")
+    endforeach()
+    foreach(marker IN ITEMS RELOAD_CONTACT_TRACE RELOAD_READINESS_GATE RELOAD_AVAILABILITY_TRACE RELOAD_REJECTED_MATRIX_TRACE)
+        string(FIND "${source}" "// ${marker}_BEGIN" begin)
+        string(FIND "${source}" "// ${marker}_END" end)
+        if(begin LESS 0 OR end LESS begin)
+            message(FATAL_ERROR "Missing reviewed diagnostic boundaries: ${marker}")
+        endif()
+        # Include indentation, but preserve the newline preceding this block.
+        string(SUBSTRING "${source}" 0 ${begin} prefix)
+        string(REGEX REPLACE "[ ]+$" "" prefix "${prefix}")
+        string(LENGTH "// ${marker}_END\n" suffix_length)
+        math(EXPR end "${end}+${suffix_length}")
+        string(SUBSTRING "${source}" ${end} -1 suffix)
+        set(source "${prefix}${suffix}")
+    endforeach()
+    set(split_contact "        const bool trackingReady = wellFromBone &&\n            player::ArmIKSystem::Instance().GetRenderTrackingFrame(frame);\n        const bool drivenReady = trackingReady && GetDrivenWeaponFrame(nativePosition, nativeForward, nativeUp);\n        const bool nativeContact = drivenReady &&\n")
+    set(original_contact "        const bool nativeContact = wellFromBone &&\n            player::ArmIKSystem::Instance().GetRenderTrackingFrame(frame) &&\n            GetDrivenWeaponFrame(nativePosition, nativeForward, nativeUp) &&\n")
+    string(REPLACE "${split_contact}" "${original_contact}" source "${source}")
+    string(FIND "${source}" "void InputHook::RefreshManualReloadReadiness(" begin)
+    string(FIND "${source}" "bool InputHook::GetWeaponClipWorldPosition(" end)
+    if(begin LESS 0 OR end LESS begin)
+        message(FATAL_ERROR "Missing readiness-only helper boundaries")
+    endif()
+    string(SUBSTRING "${source}" 0 ${begin} prefix)
+    string(SUBSTRING "${source}" ${end} -1 suffix)
+    set(${output} "${prefix}${suffix}" PARENT_SCOPE)
+endfunction()
